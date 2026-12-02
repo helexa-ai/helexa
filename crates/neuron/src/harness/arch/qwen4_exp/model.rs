@@ -657,10 +657,23 @@ impl Qwen4ExpForCausalLM {
             .vision
             .as_ref()
             .context("this model was loaded without its vision tower")?;
-        let out = vision
-            .tower
-            .forward(&pixels.to_device(&vision.device)?)?
-            .to_device(&self.device)?;
+        if vision.device.same_device(&self.device) {
+            return vision.tower.forward(pixels);
+        }
+        // candle copies between cards on the destination's stream, with no
+        // ordering against the source's (cudarc's event tracking, which
+        // would add it, is off in production). Without these syncs the
+        // tower can read pixels the model's card has not finished writing,
+        // and the model can read embeddings the tower has not finished or
+        // has already freed: the image a request sees is then partly the
+        // previous request's.
+        self.device.synchronize()?;
+        let on_tower = pixels.to_device(&vision.device)?;
+        vision.device.synchronize()?;
+        let embeds = vision.tower.forward(&on_tower)?;
+        vision.device.synchronize()?;
+        let out = embeds.to_device(&self.device)?;
+        self.device.synchronize()?;
         // The tower may run on another card from this thread; the
         // engine's kernels launch on the model's without naming a
         // context, so make the model's current again.
