@@ -7518,6 +7518,12 @@ impl VisionMeta {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
             return Self::default();
         };
+        // qwen4_exp checkpoints ship a vision tower neuron does not load
+        // yet (#314): advertising "vision" would route image requests to
+        // a model that cannot see them.
+        if v.get("model_type").and_then(|t| t.as_str()) == Some("qwen4_exp") {
+            return Self::default();
+        }
         let Some(vision_config) = v.get("vision_config") else {
             return Self::default();
         };
@@ -8837,6 +8843,24 @@ mod tests {
     /// admission controller. Those are separate readers of the same
     /// number, and a model bounded at 1 while an engine starts with 8
     /// slots is the failure this function exists to prevent.
+    /// Vision is advertised from the checkpoint's `vision_config`, but a
+    /// qwen4_exp checkpoint carries one neuron cannot load yet (#314).
+    #[test]
+    fn qwen4_exp_does_not_advertise_its_unloaded_vision_tower() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let config = |model_type: &str| {
+            format!(
+                r#"{{"model_type":"{model_type}","image_token_id":5,
+                    "vision_config":{{"patch_size":16,"spatial_merge_size":2}}}}"#
+            )
+        };
+        std::fs::write(&path, config("qwen4_exp")).unwrap();
+        assert!(!VisionMeta::from_config_path(&path).has_vision);
+        std::fs::write(&path, config("qwen3_5")).unwrap();
+        assert!(VisionMeta::from_config_path(&path).has_vision);
+    }
+
     #[test]
     fn replica_devices_follow_the_spec_then_the_host() {
         use cortex_core::harness::Replicas;

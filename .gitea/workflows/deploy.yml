@@ -259,13 +259,13 @@ jobs:
           # tier is 7 GB. A private neuron peaked at 29.6 GB of the card
           # on a 16k prompt with 8 GB, but in service (prefix-cache
           # snapshots resident) the same prompt runs ~1.2 GB higher: at
-          # 9 GB it OOMed in prefill and poisoned the model. The 16k
-          # prompt cap is the longest context measured on this stack so
-          # far; it rises with QSA selection and the KV work (#423).
+          # 9 GB it OOMed in prefill and poisoned the model. The 24,576
+          # context is a 16k prompt plus an 8k reply: the longest prompt
+          # measured on this stack so far (QSA keeps it on the engine).
           - host: beast.hanzalova.internal
             flavour: blackwell
             load_timeout: 900
-            max_prompt_tokens: 16384
+            max_prompt_tokens: 24576
             limit_memlock: infinity
             model_env: >-
               NEURON_STRATA_EXPERT_GGUF=/models/qwen3.8-flash-next/UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf
