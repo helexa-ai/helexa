@@ -266,7 +266,8 @@ jobs:
           # ~27 GiB of hot experts and computes their outputs beside the
           # first card's, which more than doubled decode on a private
           # neuron (34 -> 82 tok/s short, 31 -> 71 at 4k). 4 GiB stays
-          # free on it for the vision tower (#314).
+          # free on it for the vision tower (#314), which runs there
+          # (0.9 GB; peak 29.2 GB on that card with an image prompt).
           - host: beast.hanzalova.internal
             flavour: blackwell
             load_timeout: 900
@@ -280,6 +281,7 @@ jobs:
               NEURON_NATIVE_DECODE=1
               NEURON_EXPERT_PEER_DEVICE=1
               NEURON_EXPERT_PEER_RESERVE_MB=4096
+              NEURON_VISION_DEVICE=1
               NEURON_STRATA_DENSE=1
               STRATA_EXP_MODE=8
               NEURON_PREFILL_CHUNK_TOKENS=2048
