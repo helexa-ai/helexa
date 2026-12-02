@@ -292,8 +292,12 @@ jobs:
       # compute-cap detection when this is unset — and the GPU-less
       # builder image doesn't ship nvidia-smi. Any valid cap works for
       # a borrow-check; the real per-flavour caps live in
-      # build-prerelease.yml's matrix.
-      CUDA_COMPUTE_CAP: "86"
+      # build-prerelease.yml's matrix. The `strata-kernels` feature below
+      # ships only in the blackwell flavour, so this job builds at that
+      # flavour's cap. Without it, code behind the feature (including the
+      # probe binaries that require it) is first compiled by the deploy
+      # build on main.
+      CUDA_COMPUTE_CAP: "120"
     steps:
       - uses: actions/checkout@v4
       # sccache probing + failure classification lives in the shared
@@ -323,7 +327,7 @@ jobs:
           export PATH="/usr/local/cuda-13.0/bin:${PATH}"
           export LD_LIBRARY_PATH="/usr/local/cuda-13.0/targets/x86_64-linux/lib:/usr/local/cuda-13.0/lib64:${LD_LIBRARY_PATH:-}"
           export LIBRARY_PATH="/usr/local/cuda-13.0/targets/x86_64-linux/lib:/usr/local/cuda-13.0/lib64:${LIBRARY_PATH:-}"
-          script/ci-cargo-escalate.sh cargo check -p neuron --features cuda,flash-attn --all-targets
+          script/ci-cargo-escalate.sh cargo check -p neuron --features cuda,flash-attn,strata-kernels --all-targets
         env:
           # cudaforge shells out to `git clone` for CUTLASS if the seed
           # step above did not populate the cache. Give that clone the
