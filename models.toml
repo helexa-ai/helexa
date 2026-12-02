@@ -101,10 +101,11 @@ cost.output = 1.60
 # Qwen3.8-Flash-Next (qwen4_exp, #307) is beast's resident model from
 # #427 on: a 48-layer, 512-expert MoE whose 241 GB of BF16 experts fit
 # no card, served from the UD-IQ4_XS GGUF with every expert in host
-# memory and the hottest of them in a 9 GB VRAM tier, on one 5090. The
-# GGUF path and the rest of that setup are beast's own (deploy.yml
-# model_env); a cortex cold load leaves residency to the neuron, which
-# makes it host-resident there. Text only: its vision tower is #314.
+# memory and the hottest of them in VRAM: a 7 GB tier on the first 5090
+# and a peer tier filling the second, which also runs the vision tower
+# (#314). The GGUF path and the rest of that setup are beast's own
+# (deploy.yml model_env); a cortex cold load leaves residency to the
+# neuron, which makes it host-resident there.
 [[models]]
 id = "Qwen/Qwen3.8-Flash-Next"
 harness = "candle"
