@@ -383,7 +383,7 @@ fn run_attn(
             .as_ref()
             .context("a decoder hyper-connection injects")?;
         let (cos, sin) = rotary.plain_cos_sin(step, 1)?;
-        let mixed = candle_attn.forward(&split.input, None, &cos, &sin, step)?;
+        let mixed = candle_attn.forward(&split.input, None, &cos, &sin, step, None)?;
         let want = hc.combine(&split.residual, &mixed, inject)?;
 
         // A deliberate fault: positions one ahead of candle's.
