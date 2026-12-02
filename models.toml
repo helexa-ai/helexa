@@ -101,7 +101,7 @@ cost.output = 1.60
 # Qwen3.8-Flash-Next (qwen4_exp, #307) is beast's resident model from
 # #427 on: a 48-layer, 512-expert MoE whose 241 GB of BF16 experts fit
 # no card, served from the UD-IQ4_XS GGUF with every expert in host
-# memory and the hottest ~5,600 in a 13 GB VRAM tier, on one 5090. The
+# memory and the hottest of them in a 9 GB VRAM tier, on one 5090. The
 # GGUF path and the rest of that setup are beast's own (deploy.yml
 # model_env); a cortex cold load leaves residency to the neuron, which
 # makes it host-resident there. Text only: its vision tower is #314.
@@ -115,19 +115,11 @@ min_device_vram_mb = 30000
 pinned_on = ["beast"]
 residency_priority = 300
 
-# Below Flash-Next's class while Flash-Next is the resident model, so a
-# request for the 27B cannot evict it; it no longer has a host.
-[[models]]
-id = "Qwen/Qwen3.8-27B"
-harness = "candle"
-quant = "q6k"
-vram_mb = 42000
-min_devices = 2
-min_device_vram_mb = 24000
-pinned_on = ["beast"]
-residency_priority = 200
-cost.input = 0.30
-cost.output = 1.20
+# Qwen3.8-27B left the catalogue on 2026-12-02. Ranked below Flash-Next
+# it could not evict it, but cortex still placed it on beast beside it
+# (its tensor-parallel leader shard on device 0, where Flash-Next lives),
+# which left Flash-Next 128 MiB and refused every request. It has no
+# other host, so a request for it now gets a 404 instead.
 
 # Sampling override (#283). The model publishes `temperature = 1.0` in
 # its generation_config.json, and honouring that (#272) is correct by
