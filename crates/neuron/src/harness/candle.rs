@@ -1418,6 +1418,13 @@ impl ModelArch {
                 image_token_id,
                 chunk_size,
             )?,
+            ModelArch::Qwen4Exp(m) => m.prefill_with_images_chunked(
+                tokens,
+                offset,
+                image_pixels,
+                image_token_id,
+                chunk_size,
+            )?,
             other => anyhow::bail!(
                 "prefill_with_images_chunked: architecture {} has no vision tower",
                 std::any::type_name_of_val(other)
@@ -1436,6 +1443,7 @@ impl ModelArch {
                 let c = v.config();
                 c.patch_size * c.spatial_merge_size
             }),
+            ModelArch::Qwen4Exp(m) => m.vision_grid_factor(),
             _ => None,
         }
     }
@@ -1464,6 +1472,7 @@ impl ModelArch {
                     )
                 })?
                 .forward(image),
+            ModelArch::Qwen4Exp(m) => m.encode_image(image),
             other => anyhow::bail!(
                 "encode_image: architecture {} has no vision tower",
                 std::any::type_name_of_val(other)
@@ -7518,10 +7527,19 @@ impl VisionMeta {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
             return Self::default();
         };
-        // qwen4_exp checkpoints ship a vision tower neuron does not load
-        // yet (#314): advertising "vision" would route image requests to
-        // a model that cannot see them.
-        if v.get("model_type").and_then(|t| t.as_str()) == Some("qwen4_exp") {
+        Self::from_config(
+            &v,
+            crate::harness::arch::qwen4_exp::vision_placement()
+                != crate::harness::arch::qwen4_exp::VisionPlacement::Off,
+        )
+    }
+
+    /// `qwen4_vision`: whether a qwen4_exp load attaches its tower
+    /// (`NEURON_VISION_DEVICE` is not `none`). Without it the model must
+    /// not advertise vision, or image requests reach a model that cannot
+    /// see them.
+    fn from_config(v: &serde_json::Value, qwen4_vision: bool) -> Self {
+        if v.get("model_type").and_then(|t| t.as_str()) == Some("qwen4_exp") && !qwen4_vision {
             return Self::default();
         }
         let Some(vision_config) = v.get("vision_config") else {
@@ -8843,22 +8861,25 @@ mod tests {
     /// admission controller. Those are separate readers of the same
     /// number, and a model bounded at 1 while an engine starts with 8
     /// slots is the failure this function exists to prevent.
-    /// Vision is advertised from the checkpoint's `vision_config`, but a
-    /// qwen4_exp checkpoint carries one neuron cannot load yet (#314).
+    /// Vision is advertised from the checkpoint's `vision_config`, and a
+    /// qwen4_exp load attaches its tower unless told not to (#314): with
+    /// the tower off it must not advertise one.
     #[test]
-    fn qwen4_exp_does_not_advertise_its_unloaded_vision_tower() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let config = |model_type: &str| {
-            format!(
+    fn qwen4_exp_advertises_vision_only_with_its_tower() {
+        let config = |model_type: &str| -> serde_json::Value {
+            serde_json::from_str(&format!(
                 r#"{{"model_type":"{model_type}","image_token_id":5,
                     "vision_config":{{"patch_size":16,"spatial_merge_size":2}}}}"#
-            )
+            ))
+            .unwrap()
         };
-        std::fs::write(&path, config("qwen4_exp")).unwrap();
-        assert!(!VisionMeta::from_config_path(&path).has_vision);
-        std::fs::write(&path, config("qwen3_5")).unwrap();
-        assert!(VisionMeta::from_config_path(&path).has_vision);
+        let on = VisionMeta::from_config(&config("qwen4_exp"), true);
+        assert!(on.has_vision);
+        assert_eq!(on.image_token_id, Some(5));
+        assert_eq!(on.image_grid_factor, Some(32));
+        assert!(!VisionMeta::from_config(&config("qwen4_exp"), false).has_vision);
+        // Other architectures do not depend on the qwen4_exp setting.
+        assert!(VisionMeta::from_config(&config("qwen3_5"), false).has_vision);
     }
 
     #[test]

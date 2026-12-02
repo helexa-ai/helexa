@@ -406,11 +406,13 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
     /// Appends this step's raw indexer key: the raw tail, and on a block's
-    /// completion its pooled, normed, rotated key.
+    /// completion its pooled, normed, rotated key. A block is rotated at
+    /// `pos_base` plus its first cell's index.
     #[allow(clippy::too_many_arguments)]
     pub fn neuron_qsa_indexer_append(
         raw: *const f32,
         step: *const i32,
+        pos_base: i32,
         gamma: *const f32,
         eps: f32,
         tail: *mut f32,

@@ -191,7 +191,7 @@ impl MtpHead {
 
         let h = self
             .layer
-            .forward(&h, None, causal_mask, cos, sin, past_len)
+            .forward(&h, None, causal_mask, cos, sin, past_len, None)
             .context("mtp draft layer")?;
 
         Ok(MtpStep {

@@ -1483,6 +1483,9 @@ fn load_dense_inner(
                 },
             )
             .context("build qwen4_exp model")?;
+            if let Some(vision) = qwen4_exp_vision(&cfg_text, safetensors_paths, dtype, device)? {
+                model.attach_vision(vision);
+            }
             #[cfg(feature = "strata-kernels")]
             attach_native_decoder(&mut model, &cfg, device, native_experts, dense_source)?;
             #[cfg(not(feature = "strata-kernels"))]
@@ -1495,6 +1498,61 @@ fn load_dense_inner(
              must stay in sync"
         ),
     }
+}
+
+/// qwen4_exp's vision tower (#314), where `NEURON_VISION_DEVICE` puts
+/// it: `None` when it is switched off or the checkpoint has none.
+///
+/// On another card the tower gets its own view of the checkpoint bound
+/// there (it is 0.9 GB in shard one), and only its output crosses to the
+/// model's card. Loading it there leaves that card's context current on
+/// this thread, so the model's is made current again before returning.
+fn qwen4_exp_vision(
+    cfg_text: &str,
+    safetensors_paths: &[std::path::PathBuf],
+    dtype: candle_core::DType,
+    device: &candle_core::Device,
+) -> anyhow::Result<Option<crate::harness::arch::qwen4_exp::model::Vision>> {
+    use crate::harness::arch::qwen4_exp::{VisionPlacement, vision_placement};
+    let placement = vision_placement();
+    if placement == VisionPlacement::Off {
+        return Ok(None);
+    }
+    let v: serde_json::Value = serde_json::from_str(cfg_text).context("parse config.json")?;
+    let Some(vcfg) = v.get("vision_config") else {
+        return Ok(None);
+    };
+    let vcfg: crate::harness::arch::qwen3_5::vision::VisionConfig =
+        serde_json::from_value(vcfg.clone()).context("parse vision_config")?;
+    let started = std::time::Instant::now();
+    let vdev = match placement {
+        VisionPlacement::Cuda(ordinal) => candle_core::Device::new_cuda(ordinal)
+            .with_context(|| format!("open CUDA device {ordinal} for the vision tower"))?,
+        _ => device.clone(),
+    };
+    // SAFETY: the checkpoint files are not modified while mapped.
+    let vb = unsafe {
+        candle_nn::var_builder::ShardedSafeTensors::var_builder(safetensors_paths, dtype, &vdev)
+            .context("build the vision tower's ShardedVarBuilder")?
+    };
+    let tower =
+        crate::harness::arch::qwen3_5::vision::VisionTower::load(vcfg, vb.pp("model.visual"))
+            .context("load the qwen4_exp vision tower")?;
+    #[cfg(feature = "cuda")]
+    if let candle_core::Device::Cuda(d) = device {
+        d.cuda_stream()
+            .context()
+            .bind_to_thread()
+            .map_err(|e| anyhow::anyhow!("rebind the model's context: {e}"))?;
+    }
+    tracing::info!(
+        device = ?placement,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "qwen4_exp vision tower attached (#314)"
+    );
+    Ok(Some(crate::harness::arch::qwen4_exp::model::Vision::new(
+        tower, vdev,
+    )))
 }
 
 type ExternalExperts =

@@ -41,6 +41,10 @@ pub struct AttnShapes {
     pub max_len: usize,
     /// The widest selection QSA returns (its budget plus a partial block).
     pub cap: usize,
+    /// What a cell's rotary position is ahead of its index: the text-axis
+    /// shift an image left behind (#314), 0 for text. Baked into a
+    /// captured step, so changing it means capturing again.
+    pub pos_base: i32,
 }
 
 /// QSA's cells per block (and per KV page).
@@ -258,6 +262,23 @@ impl AttnCache {
                 "indexer import",
             )
         }
+    }
+
+    /// Replaces the pooled keys of the first blocks with `rows` (`(n,
+    /// index_dim)`, already normed and rotated): for a prefill whose
+    /// blocks were rotated at M-RoPE positions the import's re-pooling at
+    /// plain ones cannot give (#314).
+    pub fn set_pooled(&mut self, device: &CudaDevice, a: &AttnShapes, rows: &Tensor) -> Result<()> {
+        use super::decoder::copy_into;
+        let (n, width) = rows.dims2()?;
+        ensure!(
+            width == a.index_dim && n < a.max_blocks(),
+            "pooled rows are ({n}, {width}), the engine holds ({}, {})",
+            a.max_blocks(),
+            a.index_dim
+        );
+        let rows = rows.to_dtype(DType::F32)?.contiguous()?;
+        copy_into(device, &rows, &mut self.pooled)
     }
 
     /// The first `len` positions in candle's form: K and V `(1, kv_heads,
@@ -495,6 +516,7 @@ pub fn forward(
             ffi::neuron_qsa_indexer_append(
                 address(&sc.index_key) as *const f32,
                 step,
+                a.pos_base,
                 w.index_k_norm.address() as *const f32,
                 s.eps,
                 address(&cache.tail) as *mut f32,
@@ -609,6 +631,7 @@ pub fn shapes(cfg: &super::super::config::TextConfig, max_len: usize) -> Result<
         max_len: max_len.div_ceil(BLOCK) * BLOCK,
         // SAFETY: a pure function of the compiled geometry.
         cap: unsafe { ffi::neuron_qsa_cap() } as usize,
+        pos_base: 0,
     };
     ensure!(
         a.index_dim == 128

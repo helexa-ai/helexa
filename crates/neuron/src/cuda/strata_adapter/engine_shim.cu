@@ -351,12 +351,13 @@ int neuron_qsa_kv_append(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page
     return guarded([&] { k::kv_append_step(k_pool, v_pool, page_table, step, k, v, k::qsa_real_shapes(), stream); });
 }
 
-int neuron_qsa_indexer_append(const float* raw, const int32_t* step, const float* gamma, float eps, float* tail,
-                              float* dead, float* pooled, int32_t* block_pos, int64_t max_cells, void* stream) {
+int neuron_qsa_indexer_append(const float* raw, const int32_t* step, int32_t pos_base, const float* gamma, float eps,
+                              float* tail, float* dead, float* pooled, int32_t* block_pos, int64_t max_cells,
+                              void* stream) {
     return guarded([&] {
         const k::QsaIndexerBuffers b{tail, dead, pooled, block_pos};
-        k::native_qsa_indexer_append(raw, step + k::kStepPos, 0, gamma, eps, b, k::qsa_real_shapes(), max_cells,
-                                     k::RopeScaling{}, stream);
+        k::native_qsa_indexer_append(raw, step + k::kStepPos, pos_base, gamma, eps, b, k::qsa_real_shapes(),
+                                     max_cells, k::RopeScaling{}, stream);
     });
 }
 

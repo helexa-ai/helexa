@@ -385,6 +385,26 @@ impl Indexer {
         self.key_cache = None;
     }
 
+    /// The pooled, normed and rotated key of every complete block of the
+    /// cache, `(n_blocks, head_dim)`, or `None` before the first block.
+    /// What a decode engine taking over this sequence must start from
+    /// when the blocks were rotated at M-RoPE positions (#314).
+    pub fn pooled_keys(
+        &self,
+        rope: &RotaryEmbedding,
+        axes: Option<&Tensor>,
+    ) -> candle_core::Result<Option<Tensor>> {
+        let Some(cache) = &self.key_cache else {
+            return Ok(None);
+        };
+        let total = cache.dims()[1];
+        if self.selector.n_blocks(total) == 0 {
+            return Ok(None);
+        }
+        let keys = self.block_keys(cache, rope, total, axes)?;
+        Ok(Some(keys.i((0, 0))?))
+    }
+
     /// How many positions the indexer has seen.
     pub fn cached_len(&self) -> usize {
         self.key_cache.as_ref().map_or(0, |c| c.dims()[1])
@@ -414,11 +434,16 @@ impl Indexer {
 
     /// Pool the cache into blocks, norm them, and rotate each at its own
     /// block's first position. `(B, 1, n_blocks, head_dim)`.
-    fn block_keys(
+    ///
+    /// With `axes`, "position" is that first member's place on the three
+    /// M-RoPE axes (upstream rotates the pooled key with the full cos/sin
+    /// of the block's first token), which is what an image changes.
+    pub fn block_keys(
         &self,
         cache: &Tensor,
         rope: &RotaryEmbedding,
         total: usize,
+        axes: Option<&Tensor>,
     ) -> candle_core::Result<Tensor> {
         let b = cache.dims()[0];
         // The cache holds every past position, so the poolable set is
@@ -431,7 +456,14 @@ impl Indexer {
         }
         let pooled = Tensor::stack(&pooled, 0)?.to_dtype(cache.dtype())?;
         let normed = self.k_layernorm.forward(&pooled)?.unsqueeze(1)?;
-        let (cos, sin) = rope.cos_sin_at(&starts)?;
+        let (cos, sin) = match axes {
+            Some(axes) => {
+                let idx: Vec<u32> = starts.iter().map(|&s| s as u32).collect();
+                let idx = Tensor::from_vec(idx, starts.len(), axes.device())?;
+                rope.mrope_cos_sin(&axes.index_select(&idx, 1)?)?
+            }
+            None => rope.cos_sin_at(&starts)?,
+        };
         apply_partial_rotary(&normed, &cos, &sin, rope.rotary_dim())
     }
 
@@ -486,12 +518,17 @@ impl Indexer {
     /// The saving is not just the mask: below the budget the pooling,
     /// the rotation of the block keys and the scoring are all skipped,
     /// because their answer is known.
+    ///
+    /// `axes`, when given, is every position's place on the three M-RoPE
+    /// axes, `(3, past_len + L)` u32 — see [`Positions`]. `None` means a
+    /// position's place is its index on all three.
     pub fn binding_mask(
         &mut self,
         hidden: &Tensor,
         rope: &RotaryEmbedding,
         past_len: usize,
         dtype: DType,
+        axes: Option<&Tensor>,
     ) -> Result<Option<Tensor>> {
         let (batch, seq_len, _) = hidden.dims3()?;
         let (q, cache) = self.advance(hidden, past_len)?;
@@ -499,7 +536,7 @@ impl Indexer {
         if self.selector.is_dense(total) {
             return Ok(None);
         }
-        let visible = self.positions_from(&q, &cache, rope, past_len)?;
+        let visible = self.positions_from(&q, &cache, rope, past_len, axes)?;
         Ok(Some(dense_mask(
             &visible,
             batch,
@@ -529,7 +566,19 @@ impl Indexer {
         past_len: usize,
     ) -> Result<Vec<Vec<Vec<usize>>>> {
         let (q, cache) = self.advance(hidden, past_len)?;
-        self.positions_from(&q, &cache, rope, past_len)
+        self.positions_from(&q, &cache, rope, past_len, None)
+    }
+
+    /// [`Self::visible_positions`] with explicit M-RoPE positions.
+    pub fn visible_positions_at(
+        &mut self,
+        hidden: &Tensor,
+        rope: &RotaryEmbedding,
+        past_len: usize,
+        axes: Option<&Tensor>,
+    ) -> Result<Vec<Vec<Vec<usize>>>> {
+        let (q, cache) = self.advance(hidden, past_len)?;
+        self.positions_from(&q, &cache, rope, past_len, axes)
     }
 
     /// Project this step and extend the cache. Every entry point goes
@@ -568,12 +617,17 @@ impl Indexer {
         cache: &Tensor,
         rope: &RotaryEmbedding,
         past_len: usize,
+        axes: Option<&Tensor>,
     ) -> Result<Vec<Vec<Vec<usize>>>> {
         let (batch, _, seq_len, _) = q.dims4()?;
         let total = cache.dims()[1];
 
-        // Queries rotate at their own positions, which are contiguous.
-        let (cos, sin) = rope.plain_cos_sin(past_len, seq_len)?;
+        // Queries rotate at their own positions: contiguous indices, or
+        // their places on the M-RoPE axes.
+        let (cos, sin) = match axes {
+            Some(axes) => rope.mrope_cos_sin(&axes.narrow(1, past_len, seq_len)?)?,
+            None => rope.plain_cos_sin(past_len, seq_len)?,
+        };
         let q = apply_partial_rotary(q, &cos, &sin, rope.rotary_dim())?;
 
         let n_blocks = self.selector.n_blocks(total);
@@ -583,7 +637,7 @@ impl Indexer {
                 .map(|_| (0..seq_len).map(|i| (0..=past_len + i).collect()).collect())
                 .collect());
         }
-        let blocks = self.block_keys(cache, rope, total)?;
+        let blocks = self.block_keys(cache, rope, total, axes)?;
 
         // relu(q . k) summed over heads, for every (query, block) pair
         // in one batched matmul: every head and query shares the same
@@ -1376,6 +1430,60 @@ mod tests {
             out.push(per_query);
         }
         out
+    }
+
+    /// A pooled block key is rotated at its *first* member's M-RoPE
+    /// position (#314): identity axes give exactly the plain rotation,
+    /// moving a block's first position moves that block's key alone, and
+    /// moving any other member's position moves nothing.
+    #[test]
+    fn block_keys_rotate_at_their_first_members_m_rope_position() {
+        let (hidden_size, head_dim) = (8, 8);
+        let rope = rope_for(head_dim);
+        let mut ix = indexer(hidden_size, 4, head_dim, 4, 8);
+        ix.visible_positions(&hidden(1, 12, hidden_size, 2.1), &rope, 0)
+            .unwrap();
+        let axes = |shift: &[(usize, u32)]| {
+            let mut p: Vec<u32> = (0..12).collect();
+            for &(at, by) in shift {
+                p[at] += by;
+            }
+            let row = Tensor::new(p.as_slice(), &Device::Cpu).unwrap();
+            Tensor::stack(&[&row, &row, &row], 0).unwrap()
+        };
+        let keys = |a: Option<&Tensor>| -> Vec<Vec<f32>> {
+            ix.pooled_keys(&rope, a)
+                .unwrap()
+                .unwrap()
+                .to_vec2()
+                .unwrap()
+        };
+        let plain = keys(None);
+        assert_eq!(plain.len(), 3);
+        let close = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
+
+        let identity = keys(Some(&axes(&[])));
+        for b in 0..3 {
+            assert!(
+                close(&plain[b], &identity[b]),
+                "block {b}: identity axes differ"
+            );
+        }
+        // Block 1 starts at position 4.
+        let moved = keys(Some(&axes(&[(4, 3)])));
+        assert!(close(&plain[0], &moved[0]) && close(&plain[2], &moved[2]));
+        assert!(
+            !close(&plain[1], &moved[1]),
+            "block 1 ignored its first position"
+        );
+        // Position 5 is inside block 1, not its first member.
+        let inner = keys(Some(&axes(&[(5, 3)])));
+        for b in 0..3 {
+            assert!(
+                close(&plain[b], &inner[b]),
+                "block {b} moved with a non-first member"
+            );
+        }
     }
 
     /// **Gate 5.** Above the budget, where the selection actually binds,

@@ -164,11 +164,25 @@ impl DecoderLayer {
         })
     }
 
+    /// The QSA indexer's pooled block keys at `axes`, on a full-attention
+    /// layer.
+    pub fn qsa_pooled(&self, axes: Option<&Tensor>) -> Result<Option<Tensor>> {
+        match &self.mixer {
+            Mixer::Full(attn) => Ok(attn.qsa_pooled(axes)?),
+            Mixer::Linear(_) => Ok(None),
+        }
+    }
+
     /// `h` is the four-stream residual, `[B, L, hidden * hc_count]`.
     ///
     /// `ple_embed` is the gathered n-gram embedding for this step,
     /// `[B, L, hidden]` — required on the PLE layer and ignored
     /// everywhere else.
+    ///
+    /// `axes` is every position's place on the M-RoPE axes when the
+    /// sequence holds an image (`(3, past_len + L)`), for the QSA
+    /// indexer; `cos`/`sin` are already this step's.
+    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &mut self,
         h: &Tensor,
@@ -177,6 +191,7 @@ impl DecoderLayer {
         cos: &Tensor,
         sin: &Tensor,
         past_len: usize,
+        axes: Option<&Tensor>,
     ) -> Result<Tensor> {
         // Split the borrows so the sublayer closures can take `&mut`
         // while the hyper-connections are read.
@@ -202,7 +217,7 @@ impl DecoderLayer {
         };
 
         let h = through(attn_hc, &h, |x| match mixer {
-            Mixer::Full(attn) => attn.forward(x, causal_mask, cos, sin, past_len),
+            Mixer::Full(attn) => attn.forward(x, causal_mask, cos, sin, past_len, axes),
             // The recurrent path's causality is in its state lifecycle,
             // so it takes neither mask nor rotary.
             Mixer::Linear(net) => Ok(net.forward(x)?),

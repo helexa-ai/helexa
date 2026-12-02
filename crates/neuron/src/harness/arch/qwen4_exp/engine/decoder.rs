@@ -251,7 +251,9 @@ impl NativeDecoder {
         // SAFETY: the buffer holds STEP_SLOTS i32, and no copy from it is
         // in flight (the previous step's logits were read).
         let host = unsafe { std::slice::from_raw_parts_mut(self.host_step.0, STEP_SLOTS) };
-        host[..POSITION_SLOTS].fill(pos as i32);
+        // Rotary positions are the text axis: the index, shifted by what
+        // an image left behind.
+        host[..POSITION_SLOTS].fill(pos as i32 + self.a.pos_base);
         host[POSITION_SLOTS] = token as i32;
         // Strata's `qsa_step_write`: every count derived from `pos` here,
         // in one place.
@@ -587,6 +589,27 @@ impl NativeDecoder {
             bail!("layer {i} is not full attention");
         };
         cache.import(&self.device, &self.a, k, v, index_keys, w, self.s.eps)
+    }
+
+    /// Layer `i`'s pooled indexer keys from candle, `(blocks, index_dim)`,
+    /// over what [`Self::import_full`] rebuilt (#314).
+    pub fn import_pooled(&mut self, i: usize, rows: &Tensor) -> Result<()> {
+        let Mixer::Full(_, cache) = &mut self.layers[i].mixer else {
+            bail!("layer {i} is not full attention");
+        };
+        cache.set_pooled(&self.device, &self.a, rows)
+    }
+
+    /// Sets the text-axis shift an image left behind (0 without one). The
+    /// indexer bakes it into the captured step, so a change drops the
+    /// graph and the next step captures again.
+    pub fn set_rope_delta(&mut self, delta: i64) -> Result<()> {
+        let delta = i32::try_from(delta).context("rope delta out of range")?;
+        if delta != self.a.pos_base {
+            self.a.pos_base = delta;
+            self.graph = None;
+        }
+        Ok(())
     }
 
     /// How many positions the attention caches hold.

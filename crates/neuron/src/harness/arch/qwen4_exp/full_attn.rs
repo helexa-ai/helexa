@@ -115,6 +115,12 @@ impl Attention {
     /// four-stream residual. `causal_mask` is the layer's usual mask,
     /// used whenever the indexer declines to narrow it. `past_len` is
     /// the sequence offset, and must match what the KV cache holds.
+    /// The QSA indexer's pooled block keys at `axes` (see
+    /// [`super::qsa::Indexer::pooled_keys`]).
+    pub fn qsa_pooled(&self, axes: Option<&Tensor>) -> candle_core::Result<Option<Tensor>> {
+        self.indexer.pooled_keys(&self.rotary, axes)
+    }
+
     pub fn forward(
         &mut self,
         x: &Tensor,
@@ -122,6 +128,7 @@ impl Attention {
         cos: &Tensor,
         sin: &Tensor,
         past_len: usize,
+        axes: Option<&Tensor>,
     ) -> Result<Tensor> {
         let (b, l, _) = x.dims3()?;
 
@@ -129,7 +136,7 @@ impl Attention {
         // advances its own cache whether or not it produces a mask.
         let selected = self
             .indexer
-            .binding_mask(x, &self.rotary, past_len, x.dtype())?;
+            .binding_mask(x, &self.rotary, past_len, x.dtype(), axes)?;
 
         // q_proj is doubled: (query, gate) *within* each head.
         let q_raw = self
@@ -330,7 +337,7 @@ mod tests {
         let mut attn = layer(2048);
         let (cos, sin) = attn.rotary.plain_cos_sin(0, 1).unwrap();
         let out: Vec<f32> = attn
-            .forward(&unit_input(1), None, &cos, &sin, 0)
+            .forward(&unit_input(1), None, &cos, &sin, 0, None)
             .unwrap()
             .flatten_all()
             .unwrap()
@@ -355,11 +362,13 @@ mod tests {
     fn both_caches_advance_and_clear_together() {
         let mut attn = layer(2048);
         let (cos, sin) = attn.rotary.plain_cos_sin(0, 5).unwrap();
-        attn.forward(&unit_input(5), None, &cos, &sin, 0).unwrap();
+        attn.forward(&unit_input(5), None, &cos, &sin, 0, None)
+            .unwrap();
         assert_eq!(attn.indexer().cached_len(), 5);
 
         let (cos, sin) = attn.rotary.plain_cos_sin(5, 1).unwrap();
-        attn.forward(&unit_input(1), None, &cos, &sin, 5).unwrap();
+        attn.forward(&unit_input(1), None, &cos, &sin, 5, None)
+            .unwrap();
         assert_eq!(attn.indexer().cached_len(), 6);
         // Six positions is one block of four plus a tail — nowhere near
         // a 2048-token budget, so the layer stayed on the causal path.
@@ -375,7 +384,9 @@ mod tests {
     fn the_sparse_path_runs() {
         let mut attn = layer(4);
         let (cos, sin) = attn.rotary.plain_cos_sin(0, 12).unwrap();
-        let out = attn.forward(&unit_input(12), None, &cos, &sin, 0).unwrap();
+        let out = attn
+            .forward(&unit_input(12), None, &cos, &sin, 0, None)
+            .unwrap();
         assert_eq!(out.dims(), &[1, 12, HIDDEN]);
         assert!(!attn.indexer().selector().is_dense(12));
         let values: Vec<f32> = out.flatten_all().unwrap().to_vec1().unwrap();

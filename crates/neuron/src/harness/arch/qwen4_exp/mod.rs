@@ -112,3 +112,48 @@ pub struct LoadOptions<'a> {
     /// IQ4_NL, instead of the checkpoint's BF16 shards.
     pub ngram_gguf: Option<&'a std::path::Path>,
 }
+
+/// Where a qwen4_exp load puts its vision tower (#314), from
+/// `NEURON_VISION_DEVICE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisionPlacement {
+    /// `none`: no tower, and the model does not advertise vision.
+    Off,
+    /// Unset: on the language model's device.
+    ModelDevice,
+    /// A CUDA ordinal: on that card, so only the tower's output crosses
+    /// to the model's. A second card holding a peer expert tier has room
+    /// for it beside the experts.
+    Cuda(usize),
+}
+
+pub fn vision_placement() -> VisionPlacement {
+    parse_vision_placement(std::env::var("NEURON_VISION_DEVICE").ok().as_deref())
+}
+
+fn parse_vision_placement(v: Option<&str>) -> VisionPlacement {
+    match v.map(str::trim) {
+        None | Some("") => VisionPlacement::ModelDevice,
+        Some(s) if s.eq_ignore_ascii_case("none") => VisionPlacement::Off,
+        Some(s) => s
+            .parse()
+            .map(VisionPlacement::Cuda)
+            .unwrap_or(VisionPlacement::ModelDevice),
+    }
+}
+
+#[cfg(test)]
+mod vision_placement_tests {
+    use super::*;
+
+    #[test]
+    fn the_tower_follows_the_model_unless_named() {
+        assert_eq!(parse_vision_placement(None), VisionPlacement::ModelDevice);
+        assert_eq!(parse_vision_placement(Some("1")), VisionPlacement::Cuda(1));
+        assert_eq!(parse_vision_placement(Some("None")), VisionPlacement::Off);
+        assert_eq!(
+            parse_vision_placement(Some("x")),
+            VisionPlacement::ModelDevice
+        );
+    }
+}

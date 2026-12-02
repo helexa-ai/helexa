@@ -40,7 +40,8 @@ use candle_nn::var_builder::ShardedVarBuilder;
 use std::sync::Arc;
 
 use crate::harness::arch::qwen3_5::proj::{Proj, load_proj};
-use crate::harness::arch::qwen3_5::rope::RotaryEmbedding;
+use crate::harness::arch::qwen3_5::rope::{self, RotaryEmbedding};
+use crate::harness::arch::qwen3_5::vision::VisionTower;
 
 use super::config::{Config, TextConfig};
 use super::decoder::DecoderLayer;
@@ -146,6 +147,16 @@ pub struct Qwen4ExpForCausalLM {
     hc_count: usize,
     device: Device,
     dtype: DType,
+    /// Every cached position's place on the three M-RoPE axes, `(3, n)`
+    /// u32, once the sequence holds an image (#314). `None` while every
+    /// position's place is its own index, which is all text-only needs.
+    mrope: Option<Tensor>,
+    /// How far an image moved the text axis: text after it sits at
+    /// `index + rope_delta` on all three axes (negative, since an image's
+    /// tokens share positions).
+    rope_delta: i64,
+    /// The vision tower, once attached (#314).
+    vision: Option<Vision>,
     /// The native decode engine (#427), when attached: single-token
     /// forwards go through it after candle's prefill.
     #[cfg(feature = "strata-kernels")]
@@ -161,6 +172,72 @@ struct NativeDecode {
     active: bool,
     /// Probes switch it off to run candle's own decode beside it.
     enabled: bool,
+}
+
+/// The vision tower and the device it runs on, which need not be the
+/// language model's: on a host with a second card it sits there, and only
+/// its output crosses to the model.
+pub struct Vision {
+    tower: VisionTower,
+    device: Device,
+}
+
+impl Vision {
+    pub fn new(tower: VisionTower, device: Device) -> Self {
+        Self { tower, device }
+    }
+
+    /// LM tokens per image side: patch size times merge size.
+    pub fn grid_factor(&self) -> usize {
+        let c = self.tower.config();
+        c.patch_size * c.spatial_merge_size
+    }
+}
+
+/// The vision tower's output for the image tokens of one prompt chunk.
+pub struct ImageSplice<'a> {
+    /// `(n, hidden_size)`, one row per image token in the chunk, in order.
+    pub embeds: &'a Tensor,
+    /// The placeholder id the rows replace.
+    pub token_id: u32,
+}
+
+/// `x` `(1, L, hidden)` with the rows at `token_id` replaced, in order,
+/// by `image.embeds` (upstream's `masked_scatter`).
+fn splice_image(x: &Tensor, input_ids: &Tensor, image: &ImageSplice<'_>) -> Result<Tensor> {
+    let ids = input_ids
+        .flatten_all()?
+        .to_dtype(DType::U32)?
+        .to_vec1::<u32>()?;
+    let at: Vec<usize> = ids
+        .iter()
+        .enumerate()
+        .filter(|&(_, &t)| t == image.token_id)
+        .map(|(i, _)| i)
+        .collect();
+    let n = image.embeds.dim(0)?;
+    ensure!(
+        at.len() == n,
+        "{} image tokens in the chunk but {n} image rows",
+        at.len()
+    );
+    if n == 0 {
+        return Ok(x.clone());
+    }
+    let embeds = image.embeds.to_dtype(x.dtype())?.to_device(x.device())?;
+    // Contiguous runs of placeholders take one slice_assign each.
+    let mut x = x.clone();
+    let mut i = 0;
+    while i < n {
+        let mut run = 1;
+        while i + run < n && at[i + run] == at[i] + run {
+            run += 1;
+        }
+        let rows = embeds.narrow(0, i, run)?.unsqueeze(0)?;
+        x = x.slice_assign(&[0..1, at[i]..at[i] + run, 0..x.dim(2)?], &rows)?;
+        i += run;
+    }
+    Ok(x)
 }
 
 impl Qwen4ExpForCausalLM {
@@ -254,6 +331,9 @@ impl Qwen4ExpForCausalLM {
             hc_count: text.hc_count,
             device: device.clone(),
             dtype,
+            mrope: None,
+            rope_delta: 0,
+            vision: None,
             #[cfg(feature = "strata-kernels")]
             native: None,
         })
@@ -403,6 +483,15 @@ impl Qwen4ExpForCausalLM {
         if offset >= dec.max_len() {
             if native.active {
                 self.hand_back(dec, offset)?;
+                // The engine decoded text: on the record at its shifted
+                // index, so candle's next step finds it complete.
+                if let Some(m) = self.mrope.take() {
+                    let have = m.dim(1)?;
+                    let start = (have as i64 + self.rope_delta) as u32;
+                    let row = Tensor::arange(start, start + (offset - have) as u32, &self.device)?;
+                    let tail = Tensor::stack(&[&row, &row, &row], 0)?;
+                    self.mrope = Some(Tensor::cat(&[&m, &tail], 1)?);
+                }
                 native.active = false;
                 tracing::info!(
                     offset,
@@ -470,6 +559,7 @@ impl Qwen4ExpForCausalLM {
     ) -> Result<()> {
         use crate::harness::arch::snapshot::LayerKvSnapshot;
         dec.reset()?;
+        dec.set_rope_delta(self.rope_delta)?;
         for (i, layer) in self.layers.iter().enumerate() {
             match layer.snapshot_kv()? {
                 LayerKvSnapshot::Linear {
@@ -486,6 +576,13 @@ impl Qwen4ExpForCausalLM {
                         k.dim(2)?
                     );
                     dec.import_full(i, &k, &v, &keys)?;
+                    // Blocks rotated at M-RoPE positions: the engine's
+                    // re-pooling at plain ones would rotate them wrongly.
+                    if self.mrope.is_some()
+                        && let Some(rows) = layer.qsa_pooled(self.mrope.as_ref())?
+                    {
+                        dec.import_pooled(i, &rows)?;
+                    }
                 }
                 // Nothing prefilled: the engine's zeroed state is right.
                 _ if offset == 0 => {}
@@ -517,15 +614,223 @@ impl Qwen4ExpForCausalLM {
     }
 
     fn forward_inner(&mut self, input_ids: &Tensor, offset: usize) -> Result<(Tensor, Tensor)> {
+        self.forward_positioned(input_ids, offset, None)
+    }
+
+    /// One prompt chunk of a request that carries images (#314):
+    /// `position_ids` `(3, L)` is each token's place on the M-RoPE axes
+    /// (from `get_rope_index`), and `image` the tower's output for the
+    /// image tokens among `input_ids`, spliced over their embeddings.
+    /// `rope_delta` is what text after the last image is shifted by, for
+    /// the decode that follows.
+    ///
+    /// The n-gram (PLE) layer still reads the image tokens' *ids*, as
+    /// upstream does: it hashes `input_ids`, placeholders included.
+    pub fn forward_with_images(
+        &mut self,
+        input_ids: &Tensor,
+        offset: usize,
+        position_ids: &Tensor,
+        image: Option<ImageSplice<'_>>,
+        rope_delta: i64,
+    ) -> Result<Tensor> {
+        self.rope_delta = rope_delta;
+        Ok(self
+            .forward_positioned(input_ids, offset, Some((position_ids, image)))?
+            .0)
+    }
+
+    /// Attaches the vision tower, which makes image prompts servable.
+    pub fn attach_vision(&mut self, vision: Vision) {
+        self.vision = Some(vision);
+    }
+
+    /// LM tokens per image side, when a tower is attached.
+    pub fn vision_grid_factor(&self) -> Option<usize> {
+        self.vision.as_ref().map(Vision::grid_factor)
+    }
+
+    /// The tower's output for one preprocessed `(3, H, W)` image, on the
+    /// model's device: `(H/f * W/f, hidden_size)`.
+    pub fn encode_image(&self, pixels: &Tensor) -> Result<Tensor> {
+        let vision = self
+            .vision
+            .as_ref()
+            .context("this model was loaded without its vision tower")?;
+        let out = vision
+            .tower
+            .forward(&pixels.to_device(&vision.device)?)?
+            .to_device(&self.device)?;
+        // The tower may run on another card from this thread; the
+        // engine's kernels launch on the model's without naming a
+        // context, so make the model's current again.
+        #[cfg(feature = "cuda")]
+        if let Device::Cuda(d) = &self.device {
+            d.cuda_stream()
+                .context()
+                .bind_to_thread()
+                .map_err(|e| anyhow::anyhow!("rebind the model's context: {e}"))?;
+        }
+        Ok(out)
+    }
+
+    /// A prompt with images, prefilled in `chunk_size`-token chunks from
+    /// `base_offset` (the caller clears the cache first): the images are
+    /// encoded once, every position gets its M-RoPE place from
+    /// `get_rope_index`, and each chunk splices the image rows that fall
+    /// in it. Returns the last position's logits, `(1, 1, vocab)`.
+    ///
+    /// Mirrors `Qwen3_5ForCausalLM::prefill_with_images_chunked`; upstream
+    /// qwen4_exp lays out image positions exactly as Qwen3.5 does.
+    pub fn prefill_with_images_chunked(
+        &mut self,
+        tokens: &[u32],
+        base_offset: usize,
+        image_pixels: &[Tensor],
+        image_token_id: u32,
+        chunk_size: usize,
+    ) -> Result<Tensor> {
+        ensure!(!image_pixels.is_empty(), "an image prefill without images");
+        ensure!(!tokens.is_empty(), "an empty prompt");
+        let factor = self
+            .vision_grid_factor()
+            .context("this model was loaded without its vision tower")?;
+        let mut rows = Vec::with_capacity(image_pixels.len());
+        for (i, img) in image_pixels.iter().enumerate() {
+            rows.push(
+                self.encode_image(img)
+                    .with_context(|| format!("encode image {i}"))?,
+            );
+        }
+        let image_embeds = Tensor::cat(&rows, 0)?;
+        let grids = image_pixels
+            .iter()
+            .map(|t| {
+                let (_, h, w) = t.dims3()?;
+                Ok((h / factor, w / factor))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (text, height, width, delta) = rope::get_rope_index(tokens, image_token_id, &grids)?;
+        let full_pos = rope::mrope_position_tensor(&text, &height, &width, &self.device)?;
+
+        let chunk_size = chunk_size.max(1);
+        let mut logits = None;
+        let mut used = 0;
+        let mut start = 0;
+        while start < tokens.len() {
+            let end = (start + chunk_size).min(tokens.len());
+            let chunk = &tokens[start..end];
+            let input = Tensor::new(chunk, &self.device)?.unsqueeze(0)?;
+            let positions = full_pos.narrow(1, start, end - start)?;
+            let here = chunk.iter().filter(|&&t| t == image_token_id).count();
+            let embeds = image_embeds.narrow(0, used, here)?;
+            used += here;
+            let splice = (here > 0).then_some(ImageSplice {
+                embeds: &embeds,
+                token_id: image_token_id,
+            });
+            logits = Some(self.forward_with_images(
+                &input,
+                base_offset + start,
+                &positions,
+                splice,
+                delta,
+            )?);
+            start = end;
+        }
+        ensure!(
+            used == image_embeds.dim(0)?,
+            "{} image rows but {used} image tokens in the prompt",
+            image_embeds.dim(0)?
+        );
+        logits.context("no chunks")
+    }
+
+    /// The text-axis shift an image left behind, for the decode engine.
+    pub fn rope_delta(&self) -> i64 {
+        self.rope_delta
+    }
+
+    /// cos/sin for this step, and the M-RoPE record extended by it.
+    ///
+    /// A step without explicit positions is text: at its index, or at
+    /// `index + rope_delta` on all three axes once an image has moved the
+    /// text axis. The record starts at the first explicit positions and
+    /// is backfilled with the identity for what came before.
+    fn step_rope(
+        &mut self,
+        offset: usize,
+        seq_len: usize,
+        position_ids: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor)> {
+        let explicit = match position_ids {
+            Some(p) => {
+                ensure!(
+                    p.dims() == [3, seq_len],
+                    "position_ids are {:?}, expected [3, {seq_len}]",
+                    p.dims()
+                );
+                Some(p.to_dtype(DType::U32)?)
+            }
+            None => None,
+        };
+        if explicit.is_none() && self.mrope.is_none() {
+            return Ok(self.rotary.plain_cos_sin(offset, seq_len)?);
+        }
+        let step = match explicit {
+            Some(p) => p,
+            None => {
+                let start = offset as i64 + self.rope_delta;
+                ensure!(start >= 0, "text position {start} is negative");
+                let row = Tensor::arange(
+                    start as u32,
+                    (start as usize + seq_len) as u32,
+                    &self.device,
+                )?;
+                Tensor::stack(&[&row, &row, &row], 0)?
+            }
+        };
+        let before = match self.mrope.take() {
+            Some(m) => m,
+            None => {
+                let row = Tensor::arange(0u32, offset as u32, &self.device)?;
+                Tensor::stack(&[&row, &row, &row], 0)?
+            }
+        };
+        ensure!(
+            before.dim(1)? == offset,
+            "the M-RoPE record holds {} positions, the step starts at {offset}",
+            before.dim(1)?
+        );
+        let (cos, sin) = self.rotary.mrope_cos_sin(&step)?;
+        self.mrope = Some(Tensor::cat(&[&before, &step], 1)?);
+        Ok((cos, sin))
+    }
+
+    fn forward_positioned(
+        &mut self,
+        input_ids: &Tensor,
+        offset: usize,
+        images: Option<(&Tensor, Option<ImageSplice<'_>>)>,
+    ) -> Result<(Tensor, Tensor)> {
         let (batch, seq_len) = input_ids.dims2()?;
 
         // Four identical streams — the residual this architecture
         // carries between layers, not one.
         let mut probe = PhaseProbe::new(&self.device);
-        let x = self.embed_tokens.forward(input_ids)?;
+        let mut x = self.embed_tokens.forward(input_ids)?;
+        let (position_ids, image) = match images {
+            Some((p, i)) => (Some(p), i),
+            None => (None, None),
+        };
+        if let Some(image) = image {
+            ensure!(batch == 1, "images take a batch of one");
+            x = splice_image(&x, input_ids, &image)?;
+        }
         let mut h = x.repeat((1, 1, self.hc_count))?;
 
-        let (cos, sin) = self.rotary.plain_cos_sin(offset, seq_len)?;
+        let (cos, sin) = self.step_rope(offset, seq_len, position_ids)?;
+        let axes = self.mrope.clone();
         let mask = if seq_len > 1 {
             Some(self.causal_mask(batch, seq_len, offset)?)
         } else {
@@ -549,7 +854,15 @@ impl Qwen4ExpForCausalLM {
 
         for (i, layer) in self.layers.iter_mut().enumerate() {
             h = layer
-                .forward(&h, ngram.as_ref(), mask.as_ref(), &cos, &sin, offset)
+                .forward(
+                    &h,
+                    ngram.as_ref(),
+                    mask.as_ref(),
+                    &cos,
+                    &sin,
+                    offset,
+                    axes.as_ref(),
+                )
                 .with_context(|| format!("layer {i}"))?;
         }
         probe.mark("layers");
@@ -586,6 +899,12 @@ impl Qwen4ExpForCausalLM {
         #[cfg(feature = "strata-kernels")]
         if self.native.as_ref().is_some_and(|n| n.active) {
             candle_core::bail!("the native engine holds this sequence; no candle snapshot");
+        }
+        // A sequence with an image needs its M-RoPE record to resume,
+        // which a snapshot does not carry; image requests bypass the
+        // prefix cache, and this keeps it that way.
+        if self.mrope.is_some() {
+            candle_core::bail!("a sequence with an image has no snapshot");
         }
         let layers = self
             .layers
@@ -679,6 +998,8 @@ impl Qwen4ExpForCausalLM {
         if let Some(ngram) = &mut self.ngram {
             ngram.reset();
         }
+        self.mrope = None;
+        self.rope_delta = 0;
         Ok(())
     }
 
@@ -830,6 +1151,36 @@ pub fn rotary_for(cfg: &TextConfig, dtype: DType, device: &Device) -> Result<Rot
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Image rows replace the placeholder embeddings in order, contiguous
+    /// runs or not, and a count mismatch is refused (#314).
+    #[test]
+    fn image_rows_replace_their_placeholders_in_order() {
+        let dev = Device::Cpu;
+        let x = Tensor::zeros((1, 5, 2), DType::F32, &dev).unwrap();
+        let ids = Tensor::new(&[[1u32, 9, 9, 2, 9]], &dev).unwrap();
+        let rows = Tensor::new(&[[1f32, 1.], [2., 2.], [3., 3.]], &dev).unwrap();
+        let splice = ImageSplice {
+            embeds: &rows,
+            token_id: 9,
+        };
+        let out: Vec<Vec<f32>> = splice_image(&x, &ids, &splice)
+            .unwrap()
+            .squeeze(0)
+            .unwrap()
+            .to_vec2()
+            .unwrap();
+        assert_eq!(
+            out,
+            [[0., 0.], [1., 1.], [2., 2.], [0., 0.], [3., 3.]].map(|r| r.to_vec())
+        );
+        let two = rows.narrow(0, 0, 2).unwrap();
+        let short = ImageSplice {
+            embeds: &two,
+            token_id: 9,
+        };
+        assert!(splice_image(&x, &ids, &short).is_err());
+    }
     use crate::harness::arch::snapshot::LayerKvSnapshot;
     use candle_nn::var_builder::ShardedSafeTensors;
     use std::collections::HashMap;
