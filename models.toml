@@ -102,8 +102,8 @@ cost.output = 1.60
 # #427 on: a 48-layer, 512-expert MoE whose 241 GB of BF16 experts fit
 # no card, served from the UD-IQ4_XS GGUF with every expert in host
 # memory and the hottest of them in VRAM: a 7 GB tier on the first 5090
-# and a peer tier filling the second, which also runs the vision tower
-# (#314). The GGUF path and the rest of that setup are beast's own
+# and a peer tier filling the second. The vision tower (#314) runs on the
+# first. The GGUF path and the rest of that setup are beast's own
 # (deploy.yml model_env); a cortex cold load leaves residency to the
 # neuron, which makes it host-resident there.
 [[models]]
