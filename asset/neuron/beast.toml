@@ -92,13 +92,16 @@ budget_mb = 2048
 
 [[default_models]]
 # Qwen3.8-Flash-Next is the resident model (#427), replacing the
-# Qwen3.8-27B. One card: the dense path and a 13 GB VRAM expert tier on
-# device 0, every routed expert in pinned host memory, decode routed on
-# the device. The GGUF and the rest of the setup reach the process as
-# environment from deploy.yml (model_env). It serves one request at a
-# time: qwen4_exp has no batched decode yet, so admission queues the rest.
+# Qwen3.8-27B. One card: the dense path and a VRAM expert tier on device
+# 0, every routed expert in pinned host memory, decode on the native
+# engine's captured graphs. The GGUF and the rest of the setup reach the
+# process as environment from deploy.yml (model_env). It serves one
+# request at a time, and must say so here: the host's max_in_flight is
+# 8, which would hand it to the batched decode engine, and that cannot
+# assemble QSA's indexer cache (it poisoned the model on 2026-12-02).
 model_id = "Qwen/Qwen3.8-Flash-Next"
 harness = "candle"
 quant = "q4k"
 devices = [0]
 expert_residency = "host"
+max_in_flight = 1
