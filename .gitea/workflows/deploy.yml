@@ -262,6 +262,11 @@ jobs:
           # 9 GB it OOMed in prefill and poisoned the model. The 24,576
           # context is a 16k prompt plus an 8k reply: the longest prompt
           # measured on this stack so far (QSA keeps it on the engine).
+          # The second 5090 is a peer expert tier: it holds the next
+          # ~27 GiB of hot experts and computes their outputs beside the
+          # first card's, which more than doubled decode on a private
+          # neuron (34 -> 82 tok/s short, 31 -> 71 at 4k). 4 GiB stays
+          # free on it for the vision tower (#314).
           - host: beast.hanzalova.internal
             flavour: blackwell
             load_timeout: 900
@@ -273,6 +278,8 @@ jobs:
               NEURON_EXPERT_CACHE_MB=7000
               NEURON_EXPERT_DEVICE_ROUTING=1
               NEURON_NATIVE_DECODE=1
+              NEURON_EXPERT_PEER_DEVICE=1
+              NEURON_EXPERT_PEER_RESERVE_MB=4096
               NEURON_STRATA_DENSE=1
               STRATA_EXP_MODE=8
               NEURON_PREFILL_CHUNK_TOKENS=2048
