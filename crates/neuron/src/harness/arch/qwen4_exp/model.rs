@@ -975,6 +975,11 @@ impl Qwen4ExpForCausalLM {
         if let (Some(ngram), Some(ple)) = (&mut self.ngram, snap.ple.as_ref()) {
             ngram.restore(&ple.carried_ids);
         }
+        // Snapshots are only taken without an image (see
+        // `snapshot_kv_cache`): whatever image the last request held is
+        // not this sequence's.
+        self.mrope = None;
+        self.rope_delta = 0;
         Ok(())
     }
 
