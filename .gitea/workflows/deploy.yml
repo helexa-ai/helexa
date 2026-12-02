@@ -266,9 +266,10 @@ jobs:
           # ~27 GiB of hot experts and computes their outputs beside the
           # first card's, which more than doubled decode on a private
           # neuron (34 -> 82 tok/s short, 31 -> 71 at 4k). The vision tower
-          # (#314, 0.9 GB) stays on the first card: placed on the peer card
-          # it misread about one image in three, while on the first card
-          # 16 alternating images all read correctly.
+          # (#314, 0.9 GB) stays on the first card: work that crosses cards
+          # belongs in the native engine, not in candle, whose card-to-card
+          # copy returned stale image data here before it was staged
+          # through the host.
           - host: beast.hanzalova.internal
             flavour: blackwell
             load_timeout: 900

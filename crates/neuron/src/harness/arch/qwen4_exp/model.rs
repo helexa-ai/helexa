@@ -660,19 +660,20 @@ impl Qwen4ExpForCausalLM {
         if vision.device.same_device(&self.device) {
             return vision.tower.forward(pixels);
         }
-        // candle copies between cards on the destination's stream, with no
-        // ordering against the source's (cudarc's event tracking, which
-        // would add it, is off in production). Without these syncs the
-        // tower can read pixels the model's card has not finished writing,
-        // and the model can read embeddings the tower has not finished or
-        // has already freed: the image a request sees is then partly the
-        // previous request's.
+        // Cross through host memory, not candle's card-to-card copy. That
+        // copy is a device-to-device memcpy issued on the destination's
+        // stream. Between cards without peer access it returned stale data:
+        // with alternating images, about half the requests saw part of an
+        // earlier image, with or without the synchronisations below. Staged
+        // through the host, 16 of 16 read correctly. The synchronisations
+        // keep each side's work finished before the other reads it, since
+        // cudarc's event tracking, which would order the streams, may be off.
         self.device.synchronize()?;
-        let on_tower = pixels.to_device(&vision.device)?;
+        let on_tower = pixels.to_device(&Device::Cpu)?.to_device(&vision.device)?;
         vision.device.synchronize()?;
         let embeds = vision.tower.forward(&on_tower)?;
         vision.device.synchronize()?;
-        let out = embeds.to_device(&self.device)?;
+        let out = embeds.to_device(&Device::Cpu)?.to_device(&self.device)?;
         self.device.synchronize()?;
         // The tower may run on another card from this thread; the
         // engine's kernels launch on the model's without naming a
