@@ -136,37 +136,56 @@ fn build_strata_kernels(build_dir: &std::path::Path) {
             vendor.join(format!("src/kernels/cuda/{kernel}.cu")),
         ));
     }
-    // Independent translation units: compile them side by side.
-    let objects: Vec<std::path::PathBuf> = std::thread::scope(|scope| {
-        let jobs: Vec<_> = sources
-            .iter()
-            .map(|(name, source)| {
-                let object = build_dir.join(name);
-                let (cap, vendor) = (&cap, &vendor);
+    // Independent translation units, compiled side by side but no more at
+    // once than cargo's job count: each nvcc of these takes gigabytes, and
+    // two dozen together kill a small CI runner without a word.
+    let workers = std::env::var("NUM_JOBS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(4)
+        .clamp(1, sources.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut objects: Vec<(usize, std::path::PathBuf)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let (cap, vendor, sources, next, build_dir) =
+                    (&cap, &vendor, &sources, &next, &build_dir);
                 scope.spawn(move || {
-                    let status = Command::new("nvcc")
-                        .args(["-O3", "-DNDEBUG", "-std=c++20"])
-                        .arg(format!(
-                            "--generate-code=arch=compute_{cap},code=[compute_{cap},sm_{cap}]"
-                        ))
-                        .args(["-DSTRATA_Q6K_EXPERTS=1", "-DSTRATA_VERIFY_MAX_T=8"])
-                        .arg(format!("-I{}", vendor.join("third_party/ggml").display()))
-                        .arg(format!("-I{}", vendor.join("include").display()))
-                        .args(["--compiler-options", "-fPIC", "-c"])
-                        .arg(source)
-                        .arg("-o")
-                        .arg(&object)
-                        .status()
-                        .expect("run nvcc");
-                    assert!(status.success(), "nvcc failed on {}", source.display());
-                    object
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((name, source)) = sources.get(i) else {
+                            return done;
+                        };
+                        let object = build_dir.join(name);
+                        let status = Command::new("nvcc")
+                            .args(["-O3", "-DNDEBUG", "-std=c++20"])
+                            .arg(format!(
+                                "--generate-code=arch=compute_{cap},code=[compute_{cap},sm_{cap}]"
+                            ))
+                            .args(["-DSTRATA_Q6K_EXPERTS=1", "-DSTRATA_VERIFY_MAX_T=8"])
+                            .arg(format!("-I{}", vendor.join("third_party/ggml").display()))
+                            .arg(format!("-I{}", vendor.join("include").display()))
+                            .args(["--compiler-options", "-fPIC", "-c"])
+                            .arg(source)
+                            .arg("-o")
+                            .arg(&object)
+                            .status()
+                            .expect("run nvcc");
+                        assert!(status.success(), "nvcc failed on {}", source.display());
+                        done.push((i, object));
+                    }
                 })
             })
             .collect();
-        jobs.into_iter()
-            .map(|j| j.join().expect("nvcc thread"))
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("nvcc thread"))
             .collect()
     });
+    // In source order, so the archive does not depend on scheduling.
+    objects.sort_by_key(|(i, _)| *i);
+    let objects: Vec<std::path::PathBuf> = objects.into_iter().map(|(_, o)| o).collect();
     let library = build_dir.join("libneuronstrata.a");
     let _ = std::fs::remove_file(&library);
     let status = Command::new("ar")
