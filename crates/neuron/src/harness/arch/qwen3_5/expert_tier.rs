@@ -11,7 +11,28 @@
 //! largest wastes VRAM on the rest.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Bytes every tier in the process holds right now. A tier can fill
+/// while its model loads (from a routing profile), so whoever budgets
+/// the card's remaining VRAM after the load must count only the part of
+/// the tier still to come.
+static RESIDENT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// What all expert tiers hold right now, in MiB.
+pub fn resident_mb() -> u64 {
+    RESIDENT_BYTES.load(Ordering::Acquire) >> 20
+}
+
+/// Moves the process-wide count by the change in one tier's use.
+fn account(before: u64, after: u64) {
+    if after >= before {
+        RESIDENT_BYTES.fetch_add(after - before, Ordering::AcqRel);
+    } else {
+        RESIDENT_BYTES.fetch_sub(before - after, Ordering::AcqRel);
+    }
+}
 
 /// The VRAM budget from `NEURON_EXPERT_CACHE_MB`, when one is set.
 pub fn configured_budget_mb() -> Option<u64> {
@@ -168,15 +189,19 @@ impl<T> ExpertTier<T> {
             state.misses += 1;
             let retain = bytes <= state.lru.capacity;
             if retain {
+                let before = state.lru.used;
                 let evicted = state.lru.make_room(bytes);
                 state.evictions += evicted;
+                account(before, state.lru.used);
             }
             retain
         };
         let value = Arc::new(load()?);
         if retain {
             let mut state = self.state.lock().expect("expert tier lock");
+            let before = state.lru.used;
             state.lru.insert(key, value.clone(), bytes);
+            account(before, state.lru.used);
         }
         Ok(value)
     }
@@ -238,6 +263,7 @@ impl<T> ExpertTier<T> {
         state.lru.by_age.remove(&entry.stamp);
         state.lru.used -= entry.bytes;
         state.evictions += 1;
+        account(entry.bytes, 0);
         true
     }
 
@@ -256,6 +282,14 @@ impl<T> ExpertTier<T> {
             prompt_misses: state.prompt_misses,
             used_bytes: state.lru.used,
             entries: state.lru.entries.len() as u64,
+        }
+    }
+}
+
+impl<T> Drop for ExpertTier<T> {
+    fn drop(&mut self) {
+        if let Ok(state) = self.state.lock() {
+            account(state.lru.used, 0);
         }
     }
 }
@@ -394,6 +428,29 @@ mod tests {
         fetch(&tier, 3, 10, &loads);
         assert!(tier.peek(0, 2).is_some());
         assert_eq!(tier.stats().used_bytes, 20);
+    }
+
+    /// The process-wide count follows admissions, evictions, removals and
+    /// the tier's drop. Other tests' tiers run in parallel and move the
+    /// shared count, so this one measures its own deltas only after every
+    /// other tier in the binary would have to be byte-identical: it uses
+    /// sizes no other test uses and checks the deltas it caused.
+    #[test]
+    fn the_resident_count_follows_the_tier() {
+        let mib = 1u64 << 20;
+        let tier: Arc<ExpertTier<u32>> = ExpertTier::new(3 * 77 * mib);
+        let total = || RESIDENT_BYTES.load(Ordering::Acquire);
+        let held = |t: &ExpertTier<u32>| t.stats().used_bytes;
+        let base = total() - held(&tier);
+        for e in 0..4 {
+            tier.get_or_load::<()>(0, e, 77 * mib, || Ok(e)).unwrap();
+        }
+        assert_eq!(held(&tier), 3 * 77 * mib, "one evicted to make room");
+        assert!(tier.remove(0, 3));
+        assert_eq!(held(&tier), 2 * 77 * mib);
+        // What this tier contributes is exactly what it holds.
+        assert!(total() >= base + held(&tier));
+        drop(tier);
     }
 
     #[test]

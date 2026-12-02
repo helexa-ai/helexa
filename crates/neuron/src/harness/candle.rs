@@ -4517,10 +4517,15 @@ impl Harness for CandleHarness {
             // Publish the KV budget while nothing is in flight (#257) —
             // the only moment a free-VRAM reading is not already net of
             // some running sequence's reservations.
-            // The expert tier fills after this reading, so what it may
-            // come to hold is not available to KV.
+            // What the expert tier may still come to hold is not
+            // available to KV. Only the unfilled part: a tier warmed from
+            // a routing profile is already resident at this reading, and
+            // counting it again cost beast's Flash-Next 8 GB of KV budget
+            // (a 16k prompt refused against 162 MiB).
             let tier_reserved_mb = if experts_on_host_resolved {
-                super::arch::qwen3_5::expert_tier::configured_budget_mb().unwrap_or(0)
+                super::arch::qwen3_5::expert_tier::configured_budget_mb()
+                    .unwrap_or(0)
+                    .saturating_sub(super::arch::qwen3_5::expert_tier::resident_mb())
             } else {
                 0
             };
