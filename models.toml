@@ -119,28 +119,8 @@ residency_priority = 300
 # it could not evict it, but cortex still placed it on beast beside it
 # (its tensor-parallel leader shard on device 0, where Flash-Next lives),
 # which left Flash-Next 128 MiB and refused every request. It has no
-# other host, so a request for it now gets a 404 instead.
-
-# Sampling override (#283). The model publishes `temperature = 1.0` in
-# its generation_config.json, and honouring that (#272) is correct by
-# default — but measured on this stack it produced a 20% structural-
-# defect rate on ~2k-token code generation (4/20 samples failed
-# `node --check` or dropped required exports) against 0/60 at
-# temperature <= 0.6. Fisher exact one-sided p = 0.0031.
-#
-# Extrapolated at constant hazard that is a ~79% chance of at least one
-# defect in a 15k-token file, which is why this model had never once
-# completed the tower-defence task two cloud models did in ten minutes.
-#
-# 0.6 is Qwen's own published *inference* guidance for thinking mode —
-# a number that lives in a model card no machine can read, which is
-# exactly why it has to be set here by hand.
-#
-# Precedence is request > operator > model, so a caller that names a
-# temperature still gets it. MUST match asset/neuron/beast.toml;
-# script/check-config-consistency.py fails CI if it drifts.
-[models.sampling]
-temperature = 0.6
+# other host, so a request for it now gets a 404 instead. Its sampling
+# override (#283, temperature 0.6) went with it.
 
 # Mid-size dense bf16 — fits on benjy (24 GB) or beast (32 GB ea.).
 [[models]]
