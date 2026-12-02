@@ -422,6 +422,14 @@ unsafe extern "C" {
         max_cells: i64,
         stream: *mut c_void,
     ) -> i32;
+    /// After an append that completed a block, rotates its pooled key by
+    /// `delta` more positions (#314). Returns the CUDA status.
+    pub fn neuron_qsa_block_shift(
+        pooled: *mut f32,
+        step: *const i32,
+        delta: i32,
+        stream: *mut c_void,
+    ) -> i32;
     /// `n` raw keys from position 0, as `n` single appends would leave
     /// the buffers.
     #[allow(clippy::too_many_arguments)]

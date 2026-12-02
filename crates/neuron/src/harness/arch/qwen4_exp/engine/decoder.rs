@@ -253,7 +253,7 @@ impl NativeDecoder {
         let host = unsafe { std::slice::from_raw_parts_mut(self.host_step.0, STEP_SLOTS) };
         // Rotary positions are the text axis: the index, shifted by what
         // an image left behind.
-        host[..POSITION_SLOTS].fill(pos as i32 + self.a.pos_base);
+        host[..POSITION_SLOTS].fill(pos as i32 + self.a.rope_delta);
         host[POSITION_SLOTS] = token as i32;
         // Strata's `qsa_step_write`: every count derived from `pos` here,
         // in one place.
@@ -605,8 +605,8 @@ impl NativeDecoder {
     /// graph and the next step captures again.
     pub fn set_rope_delta(&mut self, delta: i64) -> Result<()> {
         let delta = i32::try_from(delta).context("rope delta out of range")?;
-        if delta != self.a.pos_base {
-            self.a.pos_base = delta;
+        if delta != self.a.rope_delta {
+            self.a.rope_delta = delta;
             self.graph = None;
         }
         Ok(())

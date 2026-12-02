@@ -72,6 +72,26 @@ int guarded(F&& f) {
 // The shared expert's elementwise steps, which upstream fuses into code
 // the engine does not vendor: SiLU(gate) * up, and scaling the expert's
 // output by the sigmoid of its one-scalar gate.
+// After an append that completed a block (step[kStepPos] % 4 == 3), rotates
+// that block's pooled key by `delta` more positions: rope(x, c + delta) =
+// rope(rope(x, c), delta), so a block the indexer rotated at its first cell's
+// index c ends at c + delta, the text-axis place an image left it (#314).
+// Strata's pairing: dims (i, i + n_rot/2), angle = pos * freq_base^(-2i/n_rot).
+__global__ void qsa_block_shift_kernel(float* pooled, const int32_t* step, int32_t delta, int dim, int n_rot,
+                                       float freq_base) {
+    const int pos = step[0];
+    if (pos % 4 != 3) return;
+    float* row = pooled + (size_t) (pos / 4) * dim;
+    const int half = n_rot / 2;
+    for (int i = threadIdx.x; i < half; i += blockDim.x) {
+        const double angle = (double) delta * pow((double) freq_base, -2.0 * i / n_rot);
+        const float c = (float) cos(angle), s = (float) sin(angle);
+        const float a = row[i], z = row[i + half];
+        row[i] = a * c - z * s;
+        row[i + half] = a * s + z * c;
+    }
+}
+
 __global__ void swiglu_kernel(const float* gate, const float* up, float* out, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -359,6 +379,13 @@ int neuron_qsa_indexer_append(const float* raw, const int32_t* step, int32_t pos
         k::native_qsa_indexer_append(raw, step + k::kStepPos, pos_base, gamma, eps, b, k::qsa_real_shapes(),
                                      max_cells, k::RopeScaling{}, stream);
     });
+}
+
+int neuron_qsa_block_shift(float* pooled, const int32_t* step, int32_t delta, void* stream) {
+    const k::QsaShapes s = k::qsa_real_shapes();
+    qsa_block_shift_kernel<<<1, 32, 0, static_cast<cudaStream_t>(stream)>>>(
+        pooled, step + k::kStepPos, delta, (int) s.idx_dim, (int) s.n_rot, (float) k::RopeScaling{}.freq_base);
+    return (int) cudaGetLastError();
 }
 
 int neuron_qsa_indexer_append_batch(const float* raw, int64_t n, const float* gamma, float eps, float* tail,

@@ -44,7 +44,7 @@ pub struct AttnShapes {
     /// What a cell's rotary position is ahead of its index: the text-axis
     /// shift an image left behind (#314), 0 for text. Baked into a
     /// captured step, so changing it means capturing again.
-    pub pos_base: i32,
+    pub rope_delta: i32,
 }
 
 /// QSA's cells per block (and per KV page).
@@ -516,7 +516,10 @@ pub fn forward(
             ffi::neuron_qsa_indexer_append(
                 address(&sc.index_key) as *const f32,
                 step,
-                a.pos_base,
+                // Strata's base must be aligned and non-negative, which an
+                // image's shift is not: blocks are rotated at their index
+                // here and shifted on below.
+                0,
                 w.index_k_norm.address() as *const f32,
                 s.eps,
                 address(&cache.tail) as *mut f32,
@@ -528,6 +531,17 @@ pub fn forward(
             ),
             "indexer append",
         )?;
+        if a.rope_delta != 0 {
+            check(
+                ffi::neuron_qsa_block_shift(
+                    address(&cache.pooled) as *mut f32,
+                    step,
+                    a.rope_delta,
+                    stream,
+                ),
+                "indexer block shift",
+            )?;
+        }
         check(
             ffi::neuron_bf16_gemv(
                 address(&sc.mixed) as *const f32,
@@ -631,7 +645,7 @@ pub fn shapes(cfg: &super::super::config::TextConfig, max_len: usize) -> Result<
         max_len: max_len.div_ceil(BLOCK) * BLOCK,
         // SAFETY: a pure function of the compiled geometry.
         cap: unsafe { ffi::neuron_qsa_cap() } as usize,
-        pos_base: 0,
+        rope_delta: 0,
     };
     ensure!(
         a.index_dim == 128
