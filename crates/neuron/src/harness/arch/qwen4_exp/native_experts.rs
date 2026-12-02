@@ -261,6 +261,76 @@ impl Drop for TierPool {
     }
 }
 
+/// The primary table's mark for an expert the peer computes: never a
+/// device or host address.
+const PEER_SENTINEL: u64 = 1;
+/// The route kernel's `skip` when no expert is computed elsewhere.
+const NO_SKIP: u64 = u64::MAX;
+/// Routed outputs per layer call the peer has room for: the largest
+/// device-routed batch at up to this many experts per token.
+const PEER_MAX_K: usize = 16;
+
+/// A second card's expert tier (`NEURON_EXPERT_PEER_DEVICE`), after
+/// Strata's `peer_experts`.
+///
+/// The peer holds a fixed set of experts the primary tier does not, and
+/// for each device-routed layer computes their outputs while the primary
+/// computes the rest; the two meet in mapped host memory, ordered by
+/// events, so the exchange is captured in the primary's step graph. The
+/// shim drives the peer card from the primary's device worker, switching
+/// device around every call: the peer's work is part of the primary's
+/// graph, so it cannot belong to another thread.
+struct Peer {
+    handle: *mut c_void,
+    device: usize,
+    /// `[layer][expert]`: whether the peer holds it.
+    held: Vec<bool>,
+    experts: usize,
+    /// Per routed output, who computes it, from the primary's route
+    /// kernel.
+    owner: CudaSlice<i32>,
+}
+
+// SAFETY: the handle is only used from the device worker that owns the
+// source; the shim sets the device it needs on every call.
+unsafe impl Send for Peer {}
+// SAFETY: as above.
+unsafe impl Sync for Peer {}
+
+impl Peer {
+    fn holds(&self, layer: usize, expert: usize) -> bool {
+        self.held
+            .get(layer * self.experts + expert)
+            .copied()
+            .unwrap_or(false)
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        // SAFETY: opened by `neuron_peer_open`, closed once. The close
+        // waits for the peer's stream.
+        unsafe { ffi::neuron_peer_close(self.handle) };
+    }
+}
+
+/// `NEURON_EXPERT_PEER_DEVICE`: the CUDA ordinal of a second card to hold
+/// experts on.
+fn peer_device() -> Option<usize> {
+    std::env::var("NEURON_EXPERT_PEER_DEVICE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+}
+
+/// `NEURON_EXPERT_PEER_RESERVE_MB`: memory left free on the peer card
+/// (default 4096), for its context and anything else it serves.
+fn peer_reserve_mb() -> u64 {
+    std::env::var("NEURON_EXPERT_PEER_RESERVE_MB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4096)
+}
+
 fn device_address<T: candle_core::cuda_backend::cudarc::driver::DeviceRepr + 'static>(
     slice: &CudaSlice<T>,
 ) -> u64 {
@@ -381,6 +451,8 @@ pub struct GgufExpertSource {
     routing: Option<DeviceRouting>,
     /// Declared after `tier`, so the experts are freed first.
     tier_pool: TierPool,
+    /// A second card's experts, when configured.
+    peer: Option<Peer>,
 }
 
 fn role(
@@ -501,18 +573,29 @@ impl GgufExpertSource {
             workspace: Mutex::new(Workspace::default()),
             routing: None,
             tier_pool,
+            peer: None,
         };
         if device_routing_enabled() {
             source.routing = Some(source.build_routing(experts)?);
         }
-        if let Some(ranked) = profile {
+        if let Some(ranked) = &profile {
             let started = std::time::Instant::now();
-            let filled = source.warm_tier(&ranked)?;
+            let filled = source.warm_tier(ranked)?;
             tracing::info!(
                 filled,
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "VRAM expert tier filled from profile"
             );
+        }
+        if let Some(device) = peer_device() {
+            if source.routing.is_some() {
+                source.peer = Some(source.open_peer(device, profile.as_deref().unwrap_or(&[]))?);
+            } else {
+                tracing::warn!(
+                    device,
+                    "NEURON_EXPERT_PEER_DEVICE needs device routing; no peer tier"
+                );
+            }
         }
         Ok(source)
     }
@@ -736,6 +819,114 @@ impl GgufExpertSource {
         })
     }
 
+    /// Fills a peer tier on `device` with the hottest experts the primary
+    /// tier lacks, as many as fit beside the reserve, and marks them in the
+    /// primary's table so its route kernel leaves them to the peer.
+    fn open_peer(&self, device: usize, ranked: &[(u16, u16)]) -> candle_core::Result<Peer> {
+        let routing = self.routing.as_ref().expect("checked by the caller");
+        let started = std::time::Instant::now();
+        let layers = self.layers.len();
+        let experts = routing.experts;
+        let max_entries = TIER_ADMIT_MAX_ROWS * PEER_MAX_K;
+        let gu: Vec<i32> = self.layers.iter().map(|l| l.gu_type).collect();
+        let dn: Vec<i32> = self.layers.iter().map(|l| l.d_type).collect();
+        let blob: Vec<u64> = self.layers.iter().map(|l| l.blob_bytes as u64).collect();
+        // SAFETY: the three arrays hold one entry per layer.
+        let handle = unsafe {
+            ffi::neuron_peer_open(
+                device as i32,
+                layers as i32,
+                experts as i32,
+                max_entries as i32,
+                self.n_embd as i64,
+                self.n_ff as i64,
+                gu.as_ptr(),
+                dn.as_ptr(),
+                blob.as_ptr(),
+            )
+        };
+        if handle.is_null() {
+            candle_core::bail!("cannot open an expert tier on CUDA device {device}");
+        }
+        let mut peer = Peer {
+            handle,
+            device,
+            held: vec![false; layers * experts],
+            experts,
+            owner: self.device.alloc_zeros::<i32>(max_entries)?,
+        };
+        // SAFETY: a query on a device the open above has initialised.
+        let free = unsafe { ffi::neuron_peer_free_bytes(device as i32) } as u64;
+        let budget = free.saturating_sub(peer_reserve_mb() << 20);
+        let primary: Vec<Vec<u32>> = match &self.tier {
+            Some(tier) => (0..layers).map(|l| tier.held(l as u32)).collect(),
+            None => vec![Vec::new(); layers],
+        };
+        let blob_bytes: Vec<usize> = self.layers.iter().map(|l| l.blob_bytes).collect();
+        let plan = super::tier_policy::plan_peer(ranked, experts, &blob_bytes, budget, |l, e| {
+            primary[l].contains(&(e as u32))
+        });
+        for (l, ids) in plan.iter().enumerate() {
+            // SAFETY: `ids` are experts of this layer, and the store holds
+            // the layer's experts in order, `blob_bytes` apart.
+            let status = unsafe {
+                ffi::neuron_peer_load_layer(
+                    handle,
+                    l as i32,
+                    ids.as_ptr(),
+                    ids.len() as i32,
+                    routing.store.layers[l].0.cast(),
+                )
+            };
+            if status != 0 {
+                candle_core::bail!("peer tier: layer {l} failed to load with status {status}");
+            }
+            for &e in ids {
+                peer.held[l * experts + e as usize] = true;
+            }
+        }
+        // The primary's table: the peer's experts get the sentinel.
+        let mut table = self.device.clone_dtoh(&routing.table)?;
+        for (entry, held) in table.iter_mut().zip(&peer.held) {
+            if *held {
+                *entry = PEER_SENTINEL;
+            }
+        }
+        let stream = self.device.cuda_stream();
+        // SAFETY: the destination is the live table, `table.len()` entries
+        // long, and the source outlives the copy: the stream is waited on
+        // below. This runs at load, before any step reads the table.
+        let status = unsafe {
+            ffi::neuron_strata_copy_to_device(
+                device_address(&routing.table) as *mut c_void,
+                table.as_ptr().cast(),
+                table.len() * 8,
+                stream.cu_stream() as *mut c_void,
+            )
+        };
+        if status != 0 {
+            candle_core::bail!("peer tier: table update failed with CUDA status {status}");
+        }
+        stream.synchronize().map_err(candle_err)?;
+        // SAFETY: a pure query of the open handle.
+        let (held, bytes) = unsafe {
+            (
+                ffi::neuron_peer_held(handle),
+                ffi::neuron_peer_bytes(handle),
+            )
+        };
+        tracing::info!(
+            device,
+            held,
+            gib = format!("{:.1}", bytes as f64 / (1u64 << 30) as f64),
+            free_gib = format!("{:.1}", free as f64 / (1u64 << 30) as f64),
+            reserve_mb = peer_reserve_mb(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "peer expert tier filled; its experts decode there"
+        );
+        Ok(peer)
+    }
+
     /// Points `layer`/`expert`'s table entry at `address` (queued), and
     /// returns how to point it back. `None` without device routing.
     fn point_table_at(
@@ -783,6 +974,9 @@ impl GgufExpertSource {
             let mut d = decayed.lock().map_err(candle_err)?;
             let base = layer_index * routing.experts;
             for &e in ids {
+                if self.peer_holds(layer_index, e as usize) {
+                    continue;
+                }
                 if let Some(c) = d.usage.get_mut(base + e as usize) {
                     *c += 1.0;
                 }
@@ -807,6 +1001,9 @@ impl GgufExpertSource {
         let mut admitted = 0;
         for e in used {
             let e = e as usize;
+            if self.peer_holds(layer_index, e) {
+                continue;
+            }
             if admitted >= routing.admit_per_layer {
                 tier.touch(layer_index as u32, e as u32);
                 continue;
@@ -822,6 +1019,10 @@ impl GgufExpertSource {
             )?;
         }
         Ok(())
+    }
+
+    fn peer_holds(&self, layer: usize, expert: usize) -> bool {
+        self.peer.as_ref().is_some_and(|p| p.holds(layer, expert))
     }
 
     /// A tier slot for `layer`/`expert`, copied from the pinned store and
@@ -1007,6 +1208,37 @@ impl GgufExpertSource {
         let miss_src = device_address(ws.miss_src.as_ref().expect("allocated"));
         let n_miss = device_address(ws.n_miss.as_ref().expect("allocated"));
         let q8 = device_address(ws.q8.as_ref().expect("allocated"));
+        let (skip, owner) = match &self.peer {
+            Some(peer) => {
+                if entries > TIER_ADMIT_MAX_ROWS * PEER_MAX_K {
+                    candle_core::bail!(
+                        "the peer tier takes at most {PEER_MAX_K} experts per token"
+                    );
+                }
+                // SAFETY: `x`, `ids` and `weights` hold `rows` tokens on
+                // this device, ready on `stream`.
+                let status = unsafe {
+                    ffi::neuron_peer_launch(
+                        peer.handle,
+                        layer_index as i32,
+                        x as *const f32,
+                        ids as *const u32,
+                        weights as *const f32,
+                        rows as i32,
+                        k as i32,
+                        stream,
+                    )
+                };
+                if status != 0 {
+                    candle_core::bail!(
+                        "peer expert launch on device {} failed with status {status}",
+                        peer.device
+                    );
+                }
+                (PEER_SENTINEL, device_address(&peer.owner))
+            }
+            None => (NO_SKIP, 0),
+        };
         // SAFETY: every pointer is a live device allocation sized above or
         // by the caller, and every kernel is ordered on the one stream.
         unsafe {
@@ -1020,6 +1252,7 @@ impl GgufExpertSource {
                 arena,
                 layer.blob_bytes as u64,
                 experts as i32,
+                skip,
                 device_address(ws.grp_ptr.as_ref().expect("allocated")) as *mut u64,
                 device_address(ws.grp_start.as_ref().expect("allocated")) as *mut i32,
                 device_address(ws.n_groups.as_ref().expect("allocated")) as *mut i32,
@@ -1028,6 +1261,7 @@ impl GgufExpertSource {
                 w_route as *mut f32,
                 miss_src as *mut u64,
                 n_miss as *mut i32,
+                owner as *mut i32,
                 stream,
             );
             if status != 0 {
@@ -1075,6 +1309,19 @@ impl GgufExpertSource {
             let status = ffi::neuron_strata_last_error();
             if status != 0 {
                 candle_core::bail!("grouped expert kernel failed with CUDA status {status}");
+            }
+            if let Some(peer) = &self.peer {
+                let status = ffi::neuron_peer_join(
+                    peer.handle,
+                    owner as *const i32,
+                    parts as *mut f32,
+                    rows as i32,
+                    k as i32,
+                    stream,
+                );
+                if status != 0 {
+                    candle_core::bail!("peer expert join failed with status {status}");
+                }
             }
         }
         Ok(())
@@ -1464,12 +1711,14 @@ mod tests {
                     0,
                     0,
                     experts as i32,
+                    u64::MAX,
                     device_address(&grp_ptr) as *mut u64,
                     device_address(&grp_start) as *mut i32,
                     device_address(&n_groups) as *mut i32,
                     device_address(&ent_dst) as *mut i32,
                     device_address(&ent_tok) as *mut i32,
                     device_address(&w_out) as *mut f32,
+                    std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     stream,
@@ -1566,6 +1815,7 @@ mod tests {
                     arena_at,
                     bytes as u64,
                     experts as i32,
+                    u64::MAX,
                     device_address(&grp_ptr) as *mut u64,
                     device_address(&grp_start) as *mut i32,
                     device_address(&n_groups) as *mut i32,
@@ -1574,6 +1824,7 @@ mod tests {
                     device_address(&w_out) as *mut f32,
                     device_address(&miss_src) as *mut u64,
                     device_address(&n_miss) as *mut i32,
+                    std::ptr::null_mut(),
                     stream,
                 ),
                 0

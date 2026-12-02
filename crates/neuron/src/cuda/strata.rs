@@ -54,6 +54,7 @@ unsafe extern "C" {
         arena: u64,
         blob_bytes: u64,
         n_experts: i32,
+        skip: u64,
         grp_ptr: *mut u64,
         grp_start: *mut i32,
         n_groups: *mut i32,
@@ -62,8 +63,62 @@ unsafe extern "C" {
         w_out: *mut f32,
         miss_src: *mut u64,
         n_miss: *mut i32,
+        owner: *mut i32,
         stream: *mut c_void,
     ) -> i32;
+    /// Opens a second card's expert tier on `device` (see the shim's
+    /// `PeerTier`): `layers` layers of `experts` experts, with each layer's
+    /// formats and blob size, and room for `max_entries` routed outputs
+    /// per call. Null on failure. Closed with `neuron_peer_close`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn neuron_peer_open(
+        device: i32,
+        layers: i32,
+        experts: i32,
+        max_entries: i32,
+        n_embd: i64,
+        n_ff: i64,
+        gu_types: *const i32,
+        d_types: *const i32,
+        blob_bytes: *const u64,
+    ) -> *mut c_void;
+    /// Free memory on `device` in bytes, 0 on error.
+    pub fn neuron_peer_free_bytes(device: i32) -> usize;
+    /// Copies `n` experts of `layer` from its pinned store at `host_base`
+    /// onto the peer, once per layer. Returns the CUDA status (-1: bad
+    /// arguments).
+    pub fn neuron_peer_load_layer(
+        handle: *mut c_void,
+        layer: i32,
+        ids: *const i32,
+        n: i32,
+        host_base: *const c_void,
+    ) -> i32;
+    /// Queues the peer's share of `layer` after the work on `stream`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn neuron_peer_launch(
+        handle: *mut c_void,
+        layer: i32,
+        x: *const f32,
+        ids: *const u32,
+        w: *const f32,
+        rows: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    /// Makes `stream` wait for the peer and copies its rows into `parts`
+    /// where `owner` (from the route kernel) marks them the peer's.
+    pub fn neuron_peer_join(
+        handle: *mut c_void,
+        owner: *const i32,
+        parts: *mut f32,
+        rows: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn neuron_peer_held(handle: *mut c_void) -> i64;
+    pub fn neuron_peer_bytes(handle: *mut c_void) -> usize;
+    pub fn neuron_peer_close(handle: *mut c_void);
     /// Copies the first `*n_miss` of `src`'s blobs (`bytes` each) to
     /// consecutive slots at `dst`; `cap` bounds the launch.
     pub fn neuron_strata_gather_blobs(

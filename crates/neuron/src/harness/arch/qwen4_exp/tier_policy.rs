@@ -97,6 +97,45 @@ pub fn plan_swaps(
     swaps
 }
 
+/// The experts a second card's tier takes, per layer: the profile's
+/// ranking first, then every expert it does not rank, both skipping what
+/// the primary tier already holds (`primary(layer, expert)`), until
+/// `budget` bytes are spent. `blob_bytes[layer]` is one expert's size.
+///
+/// The ranking orders by routing frequency, so the peer holds the next
+/// hottest experts after the primary's. The unranked rest go last, layer
+/// by layer within each expert index so no layer is favoured.
+pub fn plan_peer(
+    ranked: &[(u16, u16)],
+    experts: usize,
+    blob_bytes: &[usize],
+    budget: u64,
+    primary: impl Fn(usize, usize) -> bool,
+) -> Vec<Vec<i32>> {
+    let layers = blob_bytes.len();
+    let mut taken = vec![false; layers * experts];
+    let mut plan = vec![Vec::new(); layers];
+    let mut left = budget;
+    let unranked = (0..experts).flat_map(|e| (0..layers).map(move |l| (l, e)));
+    let order = ranked
+        .iter()
+        .map(|&(l, e)| (l as usize, e as usize))
+        .chain(unranked);
+    for (l, e) in order {
+        if l >= layers || e >= experts || taken[l * experts + e] || primary(l, e) {
+            continue;
+        }
+        let bytes = blob_bytes[l] as u64;
+        if bytes > left {
+            break;
+        }
+        left -= bytes;
+        taken[l * experts + e] = true;
+        plan[l].push(e as i32);
+    }
+    plan
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +201,31 @@ mod tests {
         let picked: Vec<(u32, u32)> = swaps.iter().map(|s| (s.admit, s.evict)).collect();
         // 10/0 and 7/3 clear 1.5; 5 against 6 does not.
         assert_eq!(picked, [(3, 0), (4, 1)]);
+    }
+
+    /// The peer takes the ranking's experts the primary lacks, in rank
+    /// order, then the unranked rest, and stops at its budget.
+    #[test]
+    fn the_peer_takes_the_next_hottest_after_the_primary() {
+        // 2 layers x 4 experts of 10 bytes; the primary holds (0, 1).
+        let ranked = [(0, 1), (1, 3), (0, 2), (1, 3)];
+        let primary = |l: usize, e: usize| (l, e) == (0, 1);
+        let plan = plan_peer(&ranked, 4, &[10, 10], 30, primary);
+        // (1, 3), (0, 2), then the first unranked: (0, 0).
+        assert_eq!(plan, [vec![2, 0], vec![3]]);
+        // A budget that is not a whole blob takes nothing more.
+        assert_eq!(
+            plan_peer(&ranked, 4, &[10, 10], 19, primary),
+            [vec![], vec![3]]
+        );
+    }
+
+    /// With room for everything the peer holds every expert the primary
+    /// does not, each once.
+    #[test]
+    fn a_large_peer_holds_everything_the_primary_does_not() {
+        let primary = |l: usize, e: usize| e == l;
+        let plan = plan_peer(&[(1, 0)], 3, &[5, 7], u64::MAX, primary);
+        assert_eq!(plan, [vec![1, 2], vec![0, 2]]);
     }
 }
