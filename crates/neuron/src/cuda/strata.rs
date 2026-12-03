@@ -635,4 +635,80 @@ unsafe extern "C" {
         t: i64,
         stream: *mut c_void,
     ) -> i32;
+    pub fn neuron_prefill_rms_rope_rows(
+        input: *const f32,
+        in_ts: i64,
+        in_hs: i64,
+        out: *mut f32,
+        out_ts: i64,
+        w: *const f32,
+        t: i64,
+        heads: i64,
+        dim: i64,
+        eps: f32,
+        pos0: i64,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn neuron_prefill_kv_append(
+        k: *const f32,
+        v: *const f32,
+        t: i64,
+        pos0: i64,
+        page_table: *const i32,
+        k_pool: *mut u16,
+        v_pool: *mut u16,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn neuron_prefill_qsa_steps(steps: *mut i32, pos0: i64, t: i64);
+    pub fn neuron_prefill_indexer_append(
+        raw: *const f32,
+        t: i64,
+        pos0: i64,
+        gamma: *const f32,
+        eps: f32,
+        tail: *mut f32,
+        dead: *mut f32,
+        pooled: *mut f32,
+        block_pos: *mut i32,
+        max_cells: i64,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn neuron_prefill_qsa_select(
+        pooled: *const f32,
+        dead: *const f32,
+        q_idx: *const f32,
+        steps: *const i32,
+        nq: i64,
+        max_blocks: i64,
+        cap: i64,
+        scores: *mut f32,
+        ids: *mut i32,
+        active: i64,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn neuron_prefill_qsa_attn(
+        q: *const f32,
+        k_pool: *const u16,
+        v_pool: *const u16,
+        page_table: *const i32,
+        ids: *const i32,
+        steps: *const i32,
+        cap: i64,
+        attn: *mut f32,
+        n_q: i64,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn neuron_prefill_gate_attn(
+        attn: *const f32,
+        q_full: *const f32,
+        out16: *mut u16,
+        t: i64,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn neuron_prefill_copy(
+        dst: *mut c_void,
+        src: *const c_void,
+        bytes: u64,
+        stream: *mut c_void,
+    ) -> i32;
 }

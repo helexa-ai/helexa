@@ -17,12 +17,17 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "strata/kernels/native_qsa_indexer.hpp"
+#include "strata/kernels/qsa.hpp"
+#include "strata/kernels/qsa_prompt_attn.hpp"
+#include "strata/kernels/qsa_select.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "strata/prefill/moe_fused.hpp"
 #include "strata/prefill/moe_fused_iq.hpp"
 
 namespace fused = strata::prefill::fused;
 namespace pf = strata::prefill;
+namespace k = strata::kernels;
 
 namespace {
 
@@ -200,5 +205,89 @@ int neuron_prefill_gdn_recurrence(float* state, const float* h, const float* gat
     return guarded([&] { pf::gdn_recurrence(state, h, gate, beta, z, gamma, eps, y, y16, T, stream); });
 }
 
+// ---- the QSA mixer over a chunk (N3 of #428), on the decode engine's
+// caches: FP16 K/V in pages of 4 cells behind its page table, and the
+// indexer's tail / dead / pooled keys. Rotary at plain positions, with
+// the decode path's (default) scaling.
+
+int neuron_prefill_rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts,
+                                 const float* w, int64_t T, int64_t heads, int64_t dim, float eps, int64_t pos0,
+                                 void* stream) {
+    return guarded([&] {
+        pf::rms_rope_rows(in, in_ts, in_hs, out, out_ts, w, T, heads, dim, eps, pos0, k::RopeScaling{}, stream);
+    });
+}
+
+int neuron_prefill_kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table,
+                             uint16_t* k_pool, uint16_t* v_pool, void* stream) {
+    return guarded([&] {
+        pf::kv_append(K, V, T, pos0, page_table, k::qsa_real_shapes().page_size, k_pool, v_pool, nullptr, nullptr,
+                      nullptr, nullptr, stream);
+    });
+}
+
+/// The per-query step entries of cells pos0 .. pos0 + T - 1, host-side:
+/// `steps` holds 4 * T int32.
+void neuron_prefill_qsa_steps(int32_t* steps, int64_t pos0, int64_t T) {
+    const k::QsaShapes s = k::qsa_real_shapes();
+    for (int64_t t = 0; t < T; ++t) {
+        const int64_t pos = pos0 + t, n_kv = pos + 1;
+        int32_t* e = steps + t * k::kStepCount;
+        e[k::kStepPos] = (int32_t) pos;
+        e[k::kStepNKv] = (int32_t) n_kv;
+        e[k::kStepNBid] = (int32_t) (n_kv / s.idx_block);
+        e[k::kStepWidth] = (int32_t) k::qsa_selection_width(n_kv, s);
+    }
+}
+
+int neuron_prefill_indexer_append(const float* raw, int64_t T, int64_t pos0, const float* gamma, float eps, float* tail,
+                                  float* dead, float* pooled, int32_t* block_pos, int64_t max_cells, void* stream) {
+    return guarded([&] {
+        const k::QsaIndexerBuffers b{tail, dead, pooled, block_pos};
+        k::native_qsa_indexer_append_batch(raw, T, pos0, 0, gamma, eps, b, k::qsa_real_shapes(), max_cells,
+                                           k::RopeScaling{}, stream);
+    });
+}
+
+/// The selection of `nq` consecutive queries: block scores (tensor cores
+/// where they run), then each query's top cells. `active` is the last
+/// query's n_bid + 1.
+int neuron_prefill_qsa_select(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                              int64_t nq, int64_t max_blocks, int64_t cap, float* scores, int32_t* ids, int64_t active,
+                              void* stream) {
+    return guarded([&] {
+        const k::QsaShapes s = k::qsa_real_shapes();
+        if (!k::qsa_block_scores_tc(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active))
+            k::qsa_block_scores(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active);
+        k::qsa_block_topk(scores, steps, nq, max_blocks, cap, s, ids, stream, active);
+    });
+}
+
+int neuron_prefill_qsa_attn(const float* q, const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table,
+                            const int32_t* ids, const int32_t* steps, int64_t cap, float* attn, int64_t n_q,
+                            void* stream) {
+    return guarded([&] {
+        k::QsaAttnPools pools;
+        pools.k_pool = k_pool;
+        pools.v_pool = v_pool;
+        pools.page_table = page_table;
+        if (!k::qsa_prompt_attn_batch(q, pools, ids, steps, cap, k::qsa_real_shapes(), attn, n_q, stream))
+            throw std::runtime_error("the tensor-core prompt attention does not take this geometry");
+    });
+}
+
+int neuron_prefill_gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream) {
+    return guarded([&] { pf::gate_attn(attn, q_full, out16, T, stream); });
+}
+
+int neuron_prefill_copy(void* dst, const void* src, uint64_t bytes, void* stream) {
+    return guarded([&] {
+        const cudaError_t e =
+            cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream));
+        if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+    });
+}
+
 }  // extern "C"
+
 

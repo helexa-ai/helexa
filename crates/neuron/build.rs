@@ -136,6 +136,7 @@ fn build_strata_kernels(build_dir: &std::path::Path) {
         "qsa_select",
         "qsa_decode_attn",
         "router_top10",
+        "qsa_prompt_attn",
     ] {
         sources.push((
             format!("strata_{kernel}.o"),

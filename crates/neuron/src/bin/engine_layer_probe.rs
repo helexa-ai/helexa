@@ -104,6 +104,12 @@ fn main() -> Result<()> {
             .get((text.vocab_size, text.hidden_size), "weight")?;
         return run_attn(gguf_path, &device, text, &lvb, source, &embed, layer, steps);
     }
+    if mode == "qsa-prefill" {
+        let embed = vb
+            .pp("model.language_model.embed_tokens")
+            .get((text.vocab_size, text.hidden_size), "weight")?;
+        return run_qsa_prefill(gguf_path, &device, text, &lvb, source, &embed, layer, steps);
+    }
     if mode == "moe-prefill" {
         let embed = vb
             .pp("model.language_model.embed_tokens")
@@ -213,6 +219,7 @@ fn run_gdn_prefill(
     tokens: usize,
 ) -> Result<()> {
     use neuron::harness::arch::qwen4_exp::engine::prefill_gdn::PrefillGdn;
+    use neuron::harness::arch::qwen4_exp::engine::prefill_hc::ChunkHc;
 
     let device = embed.device();
     let shapes = gdn::shapes(text)?;
@@ -255,6 +262,7 @@ fn run_gdn_prefill(
     let gguf = Gguf::open(gguf_path, cuda)?;
     let weights = gdn::GdnWeights::load(&gguf, layer, &shapes)?;
     let mut pf = PrefillGdn::new(cuda, &shapes, tokens)?;
+    let mut chunk_hc = ChunkHc::new(cuda, &shapes, tokens)?;
     let host: Vec<f32> = chunk.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
     // Once on a scratch state to warm cuBLAS, timed the second time.
     let mut elapsed = 0;
@@ -265,6 +273,7 @@ fn run_gdn_prefill(
         let started = std::time::Instant::now();
         pf.forward(
             cuda,
+            &mut chunk_hc,
             &weights,
             &mut state,
             &shapes,
@@ -278,6 +287,7 @@ fn run_gdn_prefill(
     let r = cuda.clone_htod(&host)?;
     pf.forward(
         cuda,
+        &mut chunk_hc,
         &weights,
         &mut state,
         &shapes,
@@ -699,6 +709,188 @@ fn run_moe_prefill(
         rel(&got, &want),
         worst.1,
         worst.0
+    );
+    Ok(())
+}
+
+/// The mixer half of full-attention layer `LAYER` over `STEPS` tokens in
+/// chunks of `PROBE_CHUNK` (default 2048) on the native prefill (#428) and
+/// on candle, then one decode step on each from the caches the chunks
+/// left. More than 2,051 tokens takes the selection past QSA's budget.
+/// `PROBE_FAULT` clears the engine's caches before the decode step.
+#[allow(clippy::too_many_arguments)]
+fn run_qsa_prefill(
+    gguf_path: &Path,
+    device: &Device,
+    text: &neuron::harness::arch::qwen4_exp::config::TextConfig,
+    lvb: &candle_nn::var_builder::ShardedVarBuilder,
+    source: Option<&dyn LinearSource>,
+    embed: &Tensor,
+    layer: usize,
+    tokens: usize,
+) -> Result<()> {
+    use neuron::harness::arch::qwen4_exp::engine::attn;
+    use neuron::harness::arch::qwen4_exp::engine::prefill_hc::ChunkHc;
+    use neuron::harness::arch::qwen4_exp::engine::prefill_qsa::PrefillQsa;
+    use neuron::harness::arch::qwen4_exp::full_attn::Attention;
+    use std::sync::Arc;
+
+    let chunk: usize = std::env::var("PROBE_CHUNK")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2048);
+    let cuda = device.as_cuda_device()?.clone();
+    let shapes = gdn::shapes(text)?;
+    let ashapes = attn::shapes(text, (tokens + 1).div_ceil(4) * 4 + 16)?;
+    let wide = shapes.hc * shapes.n_embd;
+    let rotary = Arc::new(neuron::harness::arch::qwen4_exp::model::rotary_for(
+        text,
+        DType::BF16,
+        device,
+    )?);
+    let hc = HyperConnection::load(
+        &lvb.pp("attn_hyper_connection"),
+        text.hidden_size,
+        text.hc_count,
+        text.hc_lowrank,
+        text.rms_norm_eps,
+        true,
+        source,
+    )?;
+    let mut candle_attn = Attention::load(text, rotary.clone(), &lvb.pp("self_attn"), source)?;
+    let residual = |ids: &[u32]| -> Result<Tensor> {
+        Ok(embed
+            .index_select(&Tensor::new(ids, device)?, 0)?
+            .reshape((1, ids.len(), text.hidden_size))?
+            .repeat((1, 1, text.hc_count))?
+            .contiguous()?)
+    };
+    let ids: Vec<u32> = (0..=tokens)
+        .map(|i| ((1000 + 7919 * i) % text.vocab_size) as u32)
+        .collect();
+
+    gdn::configure();
+    let gguf = Gguf::open(gguf_path, &cuda)?;
+    let weights = attn::AttnWeights::load(&gguf, layer, &shapes, &ashapes)?;
+    let mut cache = attn::AttnCache::new(&cuda, &ashapes)?;
+    let mut pf = PrefillQsa::new(&cuda, &shapes, &ashapes, chunk)?;
+    let mut chunk_hc = ChunkHc::new(&cuda, &shapes, chunk)?;
+
+    let mut p0 = 0;
+    while p0 < tokens {
+        let t = chunk.min(tokens - p0);
+        let h = residual(&ids[p0..p0 + t])?;
+        // candle, with the causal mask its model builds.
+        let mask: Vec<f32> = (0..t)
+            .flat_map(|i| {
+                (0..t + p0).map(move |j| if j <= i + p0 { 0. } else { f32::NEG_INFINITY })
+            })
+            .collect();
+        let mask = Tensor::from_vec(mask, (1, 1, t, t + p0), device)?.to_dtype(DType::BF16)?;
+        let split = hc.split(&h)?;
+        let inject = split
+            .inject
+            .as_ref()
+            .context("a decoder hyper-connection injects")?;
+        let (cos, sin) = rotary.plain_cos_sin(p0, t)?;
+        let started = std::time::Instant::now();
+        let mixed = candle_attn.forward(&split.input, Some(&mask), &cos, &sin, p0, None)?;
+        let want: Vec<f32> = hc
+            .combine(&split.residual, &mixed, inject)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1()?;
+        let candle_ms = started.elapsed().as_millis();
+
+        let host: Vec<f32> = h.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+        let r = cuda.clone_htod(&host)?;
+        cuda.cuda_stream().synchronize()?;
+        let started = std::time::Instant::now();
+        pf.forward(
+            &cuda,
+            &mut chunk_hc,
+            &weights,
+            &mut cache,
+            &shapes,
+            &ashapes,
+            r.device_ptr(r.stream()).0,
+            p0,
+            t,
+        )?;
+        cuda.cuda_stream().synchronize()?;
+        let native_us = started.elapsed().as_micros();
+        let got = cuda.clone_dtoh(&r)?;
+
+        let delta =
+            |a: &[f32], b: &[f32]| -> Vec<f32> { a.iter().zip(b).map(|(x, y)| x - y).collect() };
+        let mut worst = (0f64, 0usize);
+        for row in 0..t {
+            let span = row * wide..(row + 1) * wide;
+            let e = rel(
+                &delta(&got[span.clone()], &host[span.clone()]),
+                &delta(&want[span.clone()], &host[span]),
+            );
+            if e > worst.0 {
+                worst = (e, p0 + row);
+            }
+        }
+        println!(
+            "layer {layer} qsa-prefill, cells {p0}..{}: contribution rel err {:.3e} overall, \
+             worst cell {} at {:.3e}; native {:.2} ms, candle {candle_ms} ms",
+            p0 + t,
+            rel(&delta(&got, &host), &delta(&want, &host)),
+            worst.1,
+            worst.0,
+            native_us as f64 / 1e3
+        );
+        p0 += t;
+    }
+
+    // ---- one decode step on each, from the chunks' caches.
+    if std::env::var_os("PROBE_FAULT").is_some() {
+        cache.clear(&cuda)?;
+    }
+    let h = residual(&ids[tokens..])?;
+    let split = hc.split(&h)?;
+    let inject = split
+        .inject
+        .as_ref()
+        .context("a decoder hyper-connection injects")?;
+    let (cos, sin) = rotary.plain_cos_sin(tokens, 1)?;
+    let mixed = candle_attn.forward(&split.input, None, &cos, &sin, tokens, None)?;
+    let want: Vec<f32> = hc
+        .combine(&split.residual, &mixed, inject)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1()?;
+    let mut scratch = attn::AttnScratch::new(&cuda, &shapes, &ashapes)?;
+    let mut positions = cuda.alloc_zeros::<i32>(40)?;
+    let pos = tokens as i32;
+    let n_kv = pos + 1;
+    let mut host = [pos; 40];
+    host[32..36].fill(0);
+    host[36..].copy_from_slice(&[pos, n_kv, n_kv / 4, n_kv.min(ashapes.cap as i32)]);
+    cuda.memcpy_htod(&host, &mut positions)?;
+    let h32 = h.to_dtype(DType::F32)?.contiguous()?;
+    let out = cuda.alloc_zeros::<f32>(wide)?;
+    attn::forward(
+        &weights,
+        &mut cache,
+        &mut scratch,
+        &shapes,
+        &ashapes,
+        positions.device_ptr(positions.stream()).0,
+        positions.device_ptr(positions.stream()).0 + 36 * 4,
+        address(&h32)?,
+        out.device_ptr(out.stream()).0,
+        cuda.cuda_stream().cu_stream() as *mut std::ffi::c_void,
+    )?;
+    let got = cuda.clone_dtoh(&out)?;
+    let input: Vec<f32> = h32.flatten_all()?.to_vec1()?;
+    let delta = |r: &[f32]| -> Vec<f32> { r.iter().zip(&input).map(|(a, b)| a - b).collect() };
+    println!(
+        "  decode step at cell {tokens}: contribution rel err {:.3e}",
+        rel(&delta(&got), &delta(&want))
     );
     Ok(())
 }

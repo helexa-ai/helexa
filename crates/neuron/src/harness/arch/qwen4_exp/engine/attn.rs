@@ -50,38 +50,38 @@ pub struct AttnShapes {
 /// QSA's cells per block (and per KV page).
 pub const BLOCK: usize = 4;
 /// Indexer query heads.
-const INDEX_HEADS: usize = 4;
+pub(crate) const INDEX_HEADS: usize = 4;
 
 impl AttnShapes {
     /// Rows of pooled indexer keys: the blocks, the spare, and slack the
     /// score kernel's grid may touch.
-    fn max_blocks(&self) -> usize {
+    pub(crate) fn max_blocks(&self) -> usize {
         self.max_len / BLOCK + 2
     }
 
-    fn q_width(&self) -> usize {
+    pub(crate) fn q_width(&self) -> usize {
         self.heads * self.head_dim
     }
-    fn kv_width(&self) -> usize {
+    pub(crate) fn kv_width(&self) -> usize {
         self.kv_heads * self.head_dim
     }
 }
 
 pub struct AttnWeights {
-    hc_norm: DeviceTensor,
-    hc_down: DeviceTensor,
-    hc_up: DeviceTensor,
-    hc_inject: DeviceTensor,
-    q: DeviceTensor,
-    k: DeviceTensor,
-    v: DeviceTensor,
-    o: DeviceTensor,
-    q_norm: DeviceTensor,
-    k_norm: DeviceTensor,
-    index_k: DeviceTensor,
-    index_q: DeviceTensor,
-    index_q_norm: DeviceTensor,
-    index_k_norm: DeviceTensor,
+    pub(crate) hc_norm: DeviceTensor,
+    pub(crate) hc_down: DeviceTensor,
+    pub(crate) hc_up: DeviceTensor,
+    pub(crate) hc_inject: DeviceTensor,
+    pub(crate) q: DeviceTensor,
+    pub(crate) k: DeviceTensor,
+    pub(crate) v: DeviceTensor,
+    pub(crate) o: DeviceTensor,
+    pub(crate) q_norm: DeviceTensor,
+    pub(crate) k_norm: DeviceTensor,
+    pub(crate) index_k: DeviceTensor,
+    pub(crate) index_q: DeviceTensor,
+    pub(crate) index_q_norm: DeviceTensor,
+    pub(crate) index_k_norm: DeviceTensor,
 }
 
 fn row_bytes(ggml_type: u32, n: u64) -> usize {
@@ -158,14 +158,14 @@ impl AttnWeights {
 /// - every raw indexer key as well, f32 `[position][index_dim]`, which
 ///   only a hand-back to candle reads.
 pub struct AttnCache {
-    k: CudaSlice<half::f16>,
-    v: CudaSlice<half::f16>,
-    page_table: CudaSlice<i32>,
-    tail: CudaSlice<f32>,
-    dead: CudaSlice<f32>,
-    pooled: CudaSlice<f32>,
-    block_pos: CudaSlice<i32>,
-    index_keys: CudaSlice<f32>,
+    pub(crate) k: CudaSlice<half::f16>,
+    pub(crate) v: CudaSlice<half::f16>,
+    pub(crate) page_table: CudaSlice<i32>,
+    pub(crate) tail: CudaSlice<f32>,
+    pub(crate) dead: CudaSlice<f32>,
+    pub(crate) pooled: CudaSlice<f32>,
+    pub(crate) block_pos: CudaSlice<i32>,
+    pub(crate) index_keys: CudaSlice<f32>,
 }
 
 impl AttnCache {

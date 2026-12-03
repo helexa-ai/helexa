@@ -21,4 +21,8 @@ pub mod ple;
 #[cfg(feature = "strata-kernels")]
 pub mod prefill_gdn;
 #[cfg(feature = "strata-kernels")]
+pub mod prefill_hc;
+#[cfg(feature = "strata-kernels")]
 pub mod prefill_moe;
+#[cfg(feature = "strata-kernels")]
+pub mod prefill_qsa;

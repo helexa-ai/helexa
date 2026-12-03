@@ -1,0 +1,228 @@
+//! A layer half's hyper-connection read and write over a prompt chunk,
+//! native (#428): Strata's batched `gr_*` kernels around BF16 GEMMs.
+//!
+//! The read turns `T` rows of the residual (`hc * n_embd` f32 each) into
+//! the half's mixed input, in f32, BF16 and FP16 (each projection reads
+//! the image its kernel wants), and the inject logits the write scales by.
+//! The write adds the half's output `bo` back into the residual, in place.
+
+use std::ffi::c_void;
+
+use anyhow::{Result, ensure};
+use candle_core::CudaDevice;
+use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr};
+
+use super::gdn::GdnShapes;
+use super::prefill_moe::{Elem, check, gemm};
+use super::weights::DeviceTensor;
+use crate::cuda::strata as ffi;
+
+fn address<T>(slice: &CudaSlice<T>) -> u64 {
+    slice.device_ptr(slice.stream()).0
+}
+
+/// The widths Strata's prompt kernels are built for.
+const N_EMBD: usize = 2560;
+const HC: usize = 4;
+const HC_LR: usize = 320;
+
+/// One half's hyper-connection weights, as the decode engine holds them.
+#[derive(Clone, Copy)]
+pub struct HcWeights<'a> {
+    pub norm: &'a DeviceTensor,
+    pub down: &'a DeviceTensor,
+    pub up: &'a DeviceTensor,
+    pub inject: &'a DeviceTensor,
+}
+
+/// Chunk-sized buffers, shared by every half of every layer.
+pub struct ChunkHc {
+    cap: usize,
+    rs: CudaSlice<f32>,
+    xn16: CudaSlice<u16>,
+    lo: CudaSlice<f32>,
+    lo16: CudaSlice<u16>,
+    gated: CudaSlice<f32>,
+    inj: CudaSlice<f32>,
+    mixed: CudaSlice<f32>,
+    mixed16: CudaSlice<u16>,
+    mixed_h: CudaSlice<u16>,
+    bo: CudaSlice<f32>,
+}
+
+impl ChunkHc {
+    pub fn new(device: &CudaDevice, s: &GdnShapes, cap: usize) -> Result<Self> {
+        ensure!(
+            (s.n_embd, s.hc, s.hc_lr) == (N_EMBD, HC, HC_LR),
+            "the prompt kernels are built for n_embd {N_EMBD}, hc {HC}/{HC_LR}; \
+             this model has {s:?}"
+        );
+        let wide = s.hc * s.n_embd;
+        let n = s.n_embd;
+        Ok(Self {
+            cap,
+            rs: device.alloc_zeros(cap * s.hc)?,
+            xn16: device.alloc_zeros(cap * wide)?,
+            lo: device.alloc_zeros(cap * s.hc_lr)?,
+            lo16: device.alloc_zeros(cap * s.hc_lr)?,
+            gated: device.alloc_zeros(cap * wide)?,
+            inj: device.alloc_zeros(cap * s.hc)?,
+            mixed: device.alloc_zeros(cap * n)?,
+            mixed16: device.alloc_zeros(cap * n)?,
+            mixed_h: device.alloc_zeros(cap * n)?,
+            bo: device.alloc_zeros(cap * n)?,
+        })
+    }
+
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// The mixed input, f32 `[t][n_embd]`.
+    pub fn mixed(&self) -> u64 {
+        address(&self.mixed)
+    }
+    /// Its BF16 image.
+    pub fn mixed16(&self) -> u64 {
+        address(&self.mixed16)
+    }
+    /// Its FP16 image.
+    pub fn mixed_h(&self) -> u64 {
+        address(&self.mixed_h)
+    }
+    /// Where the half writes its output, f32 `[t][n_embd]`.
+    pub fn bo(&self) -> u64 {
+        address(&self.bo)
+    }
+
+    /// Reads `t` rows of the residual `r` through `w`.
+    pub fn read(
+        &mut self,
+        device: &CudaDevice,
+        w: HcWeights<'_>,
+        s: &GdnShapes,
+        r: u64,
+        t: usize,
+    ) -> Result<()> {
+        ensure!(
+            t > 0 && t <= self.cap,
+            "a chunk of {t} tokens (capacity {})",
+            self.cap
+        );
+        let stream = device.cuda_stream().cu_stream() as *mut c_void;
+        let wide = s.hc * s.n_embd;
+        let ti = t as i64;
+        // SAFETY (every launch below): each pointer is a live device
+        // buffer of at least the size its kernel reads or writes for `t`
+        // rows (allocated for `cap >= t` in `new`, or a decode-engine
+        // weight of the checked shape), on `stream`.
+        unsafe {
+            check(
+                ffi::neuron_prefill_gr_norm_rs(
+                    r as *const f32,
+                    w.norm.address() as *const f32,
+                    s.eps,
+                    address(&self.rs) as *mut f32,
+                    address(&self.xn16) as *mut u16,
+                    ti,
+                    stream,
+                ),
+                "hc norm",
+            )?;
+            gemm(
+                device,
+                Elem::Bf16,
+                address(&self.xn16),
+                w.down.address(),
+                address(&self.lo),
+                t,
+                s.hc_lr,
+                wide,
+            )?;
+            check(
+                ffi::neuron_prefill_gr_silu(
+                    address(&self.lo) as *const f32,
+                    address(&self.lo16) as *mut u16,
+                    ti,
+                    stream,
+                ),
+                "hc silu",
+            )?;
+            gemm(
+                device,
+                Elem::Bf16,
+                address(&self.lo16),
+                w.up.address(),
+                address(&self.gated),
+                t,
+                wide,
+                s.hc_lr,
+            )?;
+            gemm(
+                device,
+                Elem::Bf16,
+                address(&self.xn16),
+                w.inject.address(),
+                address(&self.inj),
+                t,
+                s.hc,
+                wide,
+            )?;
+            check(
+                ffi::neuron_prefill_gr_mix_r(
+                    r as *const f32,
+                    address(&self.rs) as *const f32,
+                    w.norm.address() as *const f32,
+                    address(&self.gated) as *const f32,
+                    address(&self.mixed) as *mut f32,
+                    address(&self.mixed16) as *mut u16,
+                    address(&self.mixed_h) as *mut u16,
+                    ti,
+                    stream,
+                ),
+                "hc mix",
+            )
+        }
+    }
+
+    /// `r += bo * 2 sigmoid(inj / hc)` per stream, over `t` rows.
+    pub fn write(&self, device: &CudaDevice, s: &GdnShapes, r: u64, t: usize) -> Result<()> {
+        ensure!(
+            t > 0 && t <= self.cap,
+            "a chunk of {t} tokens (capacity {})",
+            self.cap
+        );
+        // SAFETY: `r` holds `t` residual rows, `bo` and `inj` `t` rows
+        // written by this chunk's read and mixer.
+        check(
+            unsafe {
+                ffi::neuron_prefill_gr_write(
+                    r as *mut f32,
+                    address(&self.bo) as *const f32,
+                    address(&self.inj) as *const f32,
+                    s.hc as i64,
+                    t as i64,
+                    device.cuda_stream().cu_stream() as *mut c_void,
+                )
+            },
+            "hc write",
+        )
+    }
+}
+
+/// FP16 copy of a Q8_0 projection, for one GEMM at a time.
+pub(super) fn dequant_q8_0(src: u64, values: usize, dst: u64, stream: *mut c_void) -> Result<()> {
+    // SAFETY: `src` holds `values` Q8_0 values and `dst` room for as many
+    // halves; queued on `stream` after whatever read `dst` last.
+    check(
+        unsafe {
+            ffi::neuron_prefill_dequant_q8_0_f16(
+                src as *const c_void,
+                values as i64,
+                dst as *mut u16,
+                stream,
+            )
+        },
+        "projection dequant",
+    )
+}
