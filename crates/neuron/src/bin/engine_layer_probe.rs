@@ -130,6 +130,10 @@ fn main() -> Result<()> {
         .pp("model.language_model.embed_tokens")
         .get((text.vocab_size, text.hidden_size), "weight")?;
 
+    if mode == "gdn-prefill" {
+        return run_gdn_prefill(gguf_path, &cuda, text, &hc, &mut net, &embed, layer, steps);
+    }
+
     // ---- the engine.
     gdn::configure();
     let gguf = Gguf::open(gguf_path, &cuda)?;
@@ -190,6 +194,141 @@ fn main() -> Result<()> {
         );
     }
     println!("layer {layer}: worst {worst:.3e} over {steps} steps");
+    Ok(())
+}
+
+/// The mixer half of layer `LAYER` over one chunk of `STEPS` tokens on the
+/// native prefill (#428) and on candle, then one decode step on each from
+/// the state the chunk left: the step checks the handover. `PROBE_FAULT`
+/// zeroes the engine's state before that step, which the probe must see.
+#[allow(clippy::too_many_arguments)]
+fn run_gdn_prefill(
+    gguf_path: &Path,
+    cuda: &candle_core::CudaDevice,
+    text: &neuron::harness::arch::qwen4_exp::config::TextConfig,
+    hc: &HyperConnection,
+    net: &mut neuron::harness::arch::qwen3_5::linear_attn::GatedDeltaNet,
+    embed: &Tensor,
+    layer: usize,
+    tokens: usize,
+) -> Result<()> {
+    use neuron::harness::arch::qwen4_exp::engine::prefill_gdn::PrefillGdn;
+
+    let device = embed.device();
+    let shapes = gdn::shapes(text)?;
+    let wide = text.hc_count * text.hidden_size;
+    let residual = |ids: &[u32]| -> Result<Tensor> {
+        Ok(embed
+            .index_select(&Tensor::new(ids, device)?, 0)?
+            .reshape((1, ids.len(), text.hidden_size))?
+            .repeat((1, 1, text.hc_count))?
+            .contiguous()?)
+    };
+    let ids: Vec<u32> = (0..=tokens)
+        .map(|i| ((1000 + 7919 * i) % text.vocab_size) as u32)
+        .collect();
+    let (chunk, next) = (residual(&ids[..tokens])?, residual(&ids[tokens..])?);
+
+    // ---- candle: the chunk, then the next token.
+    let candle_step = |net: &mut dyn FnMut(&Tensor) -> candle_core::Result<Tensor>,
+                       h: &Tensor|
+     -> Result<Vec<f32>> {
+        let split = hc.split(h)?;
+        let inject = split
+            .inject
+            .as_ref()
+            .context("a decoder hyper-connection injects")?;
+        let mixed = net(&split.input)?;
+        Ok(hc
+            .combine(&split.residual, &mixed, inject)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1()?)
+    };
+    let started = std::time::Instant::now();
+    let want = candle_step(&mut |x| net.forward(x), &chunk)?;
+    let candle_ms = started.elapsed().as_millis();
+    let want_next = candle_step(&mut |x| net.forward(x), &next)?;
+
+    // ---- the engine.
+    gdn::configure();
+    let gguf = Gguf::open(gguf_path, cuda)?;
+    let weights = gdn::GdnWeights::load(&gguf, layer, &shapes)?;
+    let mut pf = PrefillGdn::new(cuda, &shapes, tokens)?;
+    let host: Vec<f32> = chunk.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+    // Once on a scratch state to warm cuBLAS, timed the second time.
+    let mut elapsed = 0;
+    for _ in 0..2 {
+        let mut state = gdn::GdnState::zeroed(cuda, &shapes)?;
+        let r = cuda.clone_htod(&host)?;
+        cuda.cuda_stream().synchronize()?;
+        let started = std::time::Instant::now();
+        pf.forward(
+            cuda,
+            &weights,
+            &mut state,
+            &shapes,
+            r.device_ptr(r.stream()).0,
+            tokens,
+        )?;
+        cuda.cuda_stream().synchronize()?;
+        elapsed = started.elapsed().as_micros();
+    }
+    let mut state = gdn::GdnState::zeroed(cuda, &shapes)?;
+    let r = cuda.clone_htod(&host)?;
+    pf.forward(
+        cuda,
+        &weights,
+        &mut state,
+        &shapes,
+        r.device_ptr(r.stream()).0,
+        tokens,
+    )?;
+    let got = cuda.clone_dtoh(&r)?;
+
+    if std::env::var_os("PROBE_FAULT").is_some() {
+        state.clear(cuda)?;
+    }
+    let mut scratch = gdn::GdnScratch::new(cuda, &shapes)?;
+    let next32 = next.to_dtype(DType::F32)?.contiguous()?;
+    let out = cuda.alloc_zeros::<f32>(wide)?;
+    gdn::forward(
+        &weights,
+        &mut state,
+        &mut scratch,
+        &shapes,
+        address(&next32)?,
+        out.device_ptr(out.stream()).0,
+        cuda.cuda_stream().cu_stream() as *mut std::ffi::c_void,
+    )?;
+    let got_next = cuda.clone_dtoh(&out)?;
+    let next_in: Vec<f32> = next32.flatten_all()?.to_vec1()?;
+
+    let delta =
+        |a: &[f32], b: &[f32]| -> Vec<f32> { a.iter().zip(b).map(|(x, y)| x - y).collect() };
+    let mut worst = (0f64, 0usize);
+    for row in 0..tokens {
+        let span = row * wide..(row + 1) * wide;
+        let e = rel(
+            &delta(&got[span.clone()], &host[span.clone()]),
+            &delta(&want[span.clone()], &host[span]),
+        );
+        if e > worst.0 {
+            worst = (e, row);
+        }
+    }
+    println!(
+        "layer {layer} gdn-prefill, {tokens} tokens: contribution rel err {:.3e} overall, \
+         worst row {} at {:.3e}; native {:.2} ms, candle {candle_ms} ms",
+        rel(&delta(&got, &host), &delta(&want, &host)),
+        worst.1,
+        worst.0,
+        elapsed as f64 / 1e3
+    );
+    println!(
+        "  decode step after the chunk: contribution rel err {:.3e}",
+        rel(&delta(&got_next, &next_in), &delta(&want_next, &next_in))
+    );
     Ok(())
 }
 

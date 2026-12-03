@@ -58,7 +58,7 @@ pub fn configure() {
 
 /// Element types of a GEMM operand.
 #[derive(Clone, Copy)]
-enum Elem {
+pub(super) enum Elem {
     F16,
     Bf16,
 }
@@ -75,7 +75,7 @@ impl Elem {
 /// `y[t, n] = x[t, k] . w[n, k]^T` (both row-major, `y` f32), on cuBLAS
 /// with f32 accumulation, on the handle's stream.
 #[allow(clippy::too_many_arguments)]
-fn gemm(
+pub(super) fn gemm(
     device: &CudaDevice,
     elem: Elem,
     x: u64,
@@ -85,11 +85,27 @@ fn gemm(
     n: usize,
     k: usize,
 ) -> Result<()> {
+    gemm_ld(device, elem, x, w, y, t, n, k, n)
+}
+
+/// [`gemm`] with `y`'s rows `ldy` floats apart.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gemm_ld(
+    device: &CudaDevice,
+    elem: Elem,
+    x: u64,
+    w: u64,
+    y: u64,
+    t: usize,
+    n: usize,
+    k: usize,
+    ldy: usize,
+) -> Result<()> {
     let blas_handle = device.cublas_handle();
     let (alpha, beta) = (1f32, 0f32);
     // Column-major: y^T (n x t) = w (k x n)^T . x^T (k x t).
     // SAFETY: `x` holds `t * k`, `w` `n * k` values of `elem`, and `y`
-    // room for `t * n` floats; the handle runs on the caller's stream.
+    // room for `t` rows of `ldy >= n` floats; the handle runs on the caller's stream.
     unsafe {
         blas::gemm_ex(
             *blas_handle.handle(),
@@ -108,7 +124,7 @@ fn gemm(
             (&raw const beta).cast(),
             y as *mut c_void,
             blas_sys::cudaDataType::CUDA_R_32F,
-            n as i32,
+            ldy as i32,
             blas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
             blas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
         )

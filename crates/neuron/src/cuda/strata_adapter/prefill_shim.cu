@@ -162,4 +162,43 @@ int neuron_prefill_swiglu_pair(const float* gate, const float* up, uint16_t* h16
     return guarded([&] { pf::swiglu_pair(gate, up, h16, rows, stream); });
 }
 
+// ---- the hyper-connection read and write of a chunk, and the GDN mixer
+// over it (N2 of #428). The decode engine's state layouts: the conv
+// history [channel][3], oldest first, and the recurrent state
+// (S, h_v, S), j fastest.
+
+int neuron_prefill_gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T,
+                              void* stream) {
+    return guarded([&] { pf::gr_norm_rs(R, w_norm, eps, rs, xn16, T, stream); });
+}
+
+int neuron_prefill_gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream) {
+    return guarded([&] { pf::gr_silu(lo, lo16, T, stream); });
+}
+
+int neuron_prefill_gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed,
+                            uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
+    return guarded([&] { pf::gr_mix_r(R, rs, w_norm, gated, mixed, mixed16, T, stream, mixed_h); });
+}
+
+int neuron_prefill_gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream) {
+    return guarded([&] { pf::gr_write(R, bo, inj, inj_ld, T, stream); });
+}
+
+int neuron_prefill_gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T,
+                             void* stream) {
+    return guarded([&] { pf::gdn_gates(ab, dt, ssm_a, gate, beta, T, stream); });
+}
+
+int neuron_prefill_gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps,
+                            void* stream) {
+    return guarded([&] { pf::gdn_conv(history, qkv, conv_w, h, T, eps, stream); });
+}
+
+int neuron_prefill_gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
+                                  const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream) {
+    return guarded([&] { pf::gdn_recurrence(state, h, gate, beta, z, gamma, eps, y, y16, T, stream); });
+}
+
 }  // extern "C"
+

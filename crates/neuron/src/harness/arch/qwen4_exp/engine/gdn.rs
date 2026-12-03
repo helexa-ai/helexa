@@ -71,32 +71,32 @@ impl GdnShapes {
         self.channels()
     }
 
-    fn qk(&self) -> usize {
+    pub(crate) fn qk(&self) -> usize {
         self.k_heads * STATE_SIZE
     }
-    fn value(&self) -> usize {
+    pub(crate) fn value(&self) -> usize {
         self.v_heads * STATE_SIZE
     }
-    fn channels(&self) -> usize {
+    pub(crate) fn channels(&self) -> usize {
         2 * self.qk() + self.value()
     }
 }
 
 /// One layer's weights for the mixer half.
 pub struct GdnWeights {
-    hc_norm: DeviceTensor,
-    hc_down: DeviceTensor,
-    hc_up: DeviceTensor,
-    hc_inject: DeviceTensor,
-    qkv: DeviceTensor,
-    gate: DeviceTensor,
-    out: DeviceTensor,
-    alpha: DeviceTensor,
-    beta: DeviceTensor,
-    conv: DeviceTensor,
-    norm: DeviceTensor,
-    dt: DeviceTensor,
-    ssm_a: DeviceTensor,
+    pub(crate) hc_norm: DeviceTensor,
+    pub(crate) hc_down: DeviceTensor,
+    pub(crate) hc_up: DeviceTensor,
+    pub(crate) hc_inject: DeviceTensor,
+    pub(crate) qkv: DeviceTensor,
+    pub(crate) gate: DeviceTensor,
+    pub(crate) out: DeviceTensor,
+    pub(crate) alpha: DeviceTensor,
+    pub(crate) beta: DeviceTensor,
+    pub(crate) conv: DeviceTensor,
+    pub(crate) norm: DeviceTensor,
+    pub(crate) dt: DeviceTensor,
+    pub(crate) ssm_a: DeviceTensor,
 }
 
 fn row_bytes(ggml_type: u32, n: u64) -> usize {

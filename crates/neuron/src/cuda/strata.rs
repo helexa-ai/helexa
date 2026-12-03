@@ -570,4 +570,69 @@ unsafe extern "C" {
         rows: i64,
         stream: *mut c_void,
     ) -> i32;
+    pub fn neuron_prefill_gr_norm_rs(
+        r: *const f32,
+        w_norm: *const f32,
+        eps: f32,
+        rs: *mut f32,
+        xn16: *mut u16,
+        t: i64,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn neuron_prefill_gr_silu(
+        lo: *const f32,
+        lo16: *mut u16,
+        t: i64,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn neuron_prefill_gr_mix_r(
+        r: *const f32,
+        rs: *const f32,
+        w_norm: *const f32,
+        gated: *const f32,
+        mixed: *mut f32,
+        mixed16: *mut u16,
+        mixed_h: *mut u16,
+        t: i64,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn neuron_prefill_gr_write(
+        r: *mut f32,
+        bo: *const f32,
+        inj: *const f32,
+        inj_ld: i64,
+        t: i64,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn neuron_prefill_gdn_gates(
+        ab: *const f32,
+        dt: *const f32,
+        ssm_a: *const f32,
+        gate: *mut f32,
+        beta: *mut f32,
+        t: i64,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn neuron_prefill_gdn_conv(
+        history: *mut f32,
+        qkv: *const f32,
+        conv_w: *const f32,
+        h: *mut f32,
+        t: i64,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn neuron_prefill_gdn_recurrence(
+        state: *mut f32,
+        h: *const f32,
+        gate: *const f32,
+        beta: *const f32,
+        z: *const f32,
+        gamma: *const f32,
+        eps: f32,
+        y: *mut f32,
+        y16: *mut u16,
+        t: i64,
+        stream: *mut c_void,
+    ) -> i32;
 }
