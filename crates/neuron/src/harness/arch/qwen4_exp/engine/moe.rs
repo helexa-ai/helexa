@@ -39,11 +39,11 @@ pub struct MoeWeights {
     hc_down: DeviceTensor,
     hc_up: DeviceTensor,
     hc_inject: DeviceTensor,
-    router: DeviceTensor,
-    shared_gate: DeviceTensor,
-    shared_up: DeviceTensor,
-    shared_down: DeviceTensor,
-    shared_scale: DeviceTensor,
+    pub(crate) router: DeviceTensor,
+    pub(crate) shared_gate: DeviceTensor,
+    pub(crate) shared_up: DeviceTensor,
+    pub(crate) shared_down: DeviceTensor,
+    pub(crate) shared_scale: DeviceTensor,
 }
 
 fn row_bytes(ggml_type: u32, n: u64) -> usize {

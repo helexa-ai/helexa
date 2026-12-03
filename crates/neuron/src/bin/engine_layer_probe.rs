@@ -2,8 +2,14 @@
 //! checkpoint and GGUF.
 //!
 //! ```sh
-//! neuron-engine-layer-probe GGUF_FIRST_SHARD HF_SNAPSHOT_DIR [LAYER] [STEPS] [gdn|attn|moe]
+//! neuron-engine-layer-probe GGUF_FIRST_SHARD HF_SNAPSHOT_DIR [LAYER] [STEPS] [gdn|attn|moe|moe-prefill]
 //! ```
+//!
+//! `moe-prefill` runs the MoE block of layer `LAYER` over one prompt chunk
+//! of `STEPS` tokens on the native prefill (#428) and on candle, from the
+//! same input. `PROBE_RING` sets the expert ring's slots (default 64): a
+//! small ring reuses slots within the chunk, and must give the same
+//! output bit for bit.
 //!
 //! `gdn` (default) runs the mixer half of linear-attention layer `LAYER`
 //! (default 0); `moe` runs the MoE half of any layer, and needs
@@ -97,6 +103,12 @@ fn main() -> Result<()> {
             .pp("model.language_model.embed_tokens")
             .get((text.vocab_size, text.hidden_size), "weight")?;
         return run_attn(gguf_path, &device, text, &lvb, source, &embed, layer, steps);
+    }
+    if mode == "moe-prefill" {
+        let embed = vb
+            .pp("model.language_model.embed_tokens")
+            .get((text.vocab_size, text.hidden_size), "weight")?;
+        return run_moe_prefill(gguf_path, &device, text, &lvb, dense, &embed, layer, steps);
     }
     if mode == "moe" {
         let embed = vb
@@ -322,6 +334,233 @@ fn run_moe(
         );
     }
     println!("layer {layer} moe: worst {worst:.3e} over {steps} steps");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_moe_prefill(
+    gguf_path: &Path,
+    device: &Device,
+    text: &neuron::harness::arch::qwen4_exp::config::TextConfig,
+    lvb: &candle_nn::var_builder::ShardedVarBuilder,
+    dense: GgufDenseSource,
+    embed: &Tensor,
+    layer: usize,
+    tokens: usize,
+) -> Result<()> {
+    use neuron::harness::arch::qwen4_exp::engine::{moe, prefill_moe};
+    use neuron::harness::arch::qwen4_exp::native_experts::{GgufExpertSource, NativeExpertFactory};
+    use std::sync::Arc;
+
+    if std::env::var("NEURON_EXPERT_DEVICE_ROUTING").as_deref() != Ok("1") {
+        bail!("the moe-prefill probe needs NEURON_EXPERT_DEVICE_ROUTING=1");
+    }
+    let cuda = device.as_cuda_device()?.clone();
+    let shapes = gdn::shapes(text)?;
+    let mshapes = moe::shapes(text)?;
+    // A tier of `PROBE_TIER_MB` (default none): with one, part of the
+    // layer is read from VRAM slots and the rest through the ring.
+    let tier_mb = std::env::var("PROBE_TIER_MB")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let experts = Arc::new(GgufExpertSource::open(
+        gguf_path,
+        device,
+        text.num_hidden_layers,
+        text.num_experts,
+        text.hidden_size,
+        text.moe_intermediate_size,
+        tier_mb,
+    )?);
+    let dense: Arc<dyn LinearSource> = Arc::new(dense);
+    let opts = neuron::harness::arch::qwen4_exp::LoadOptions {
+        quant: None,
+        safetensors_paths: &[],
+        isq_cache: None,
+        experts_onto: &Device::Cpu,
+        experts_vb: None,
+        expert_tier: None,
+        external_experts: Some(Arc::new(NativeExpertFactory(experts.clone()))),
+        dense: Some(dense.clone()),
+        ngram_gguf: Some(gguf_path),
+    };
+    let hc = HyperConnection::load(
+        &lvb.pp("mlp_hyper_connection"),
+        text.hidden_size,
+        text.hc_count,
+        text.hc_lowrank,
+        text.rms_norm_eps,
+        true,
+        Some(dense.as_ref()),
+    )?;
+    let block = neuron::harness::arch::qwen4_exp::moe::load(text, &lvb.pp("mlp"), &opts)?;
+    let router_w = lvb
+        .pp("mlp")
+        .pp("gate")
+        .get((text.num_experts, text.hidden_size), "weight")?;
+
+    // The chunk: distinct tokens, each embedding repeated over the
+    // streams, through the hyper-connection's read as the block sees it.
+    let ids: Vec<u32> = (0..tokens)
+        .map(|i| ((1000 + 7919 * i) % text.vocab_size) as u32)
+        .collect();
+    let h = embed
+        .index_select(&Tensor::new(ids.as_slice(), device)?, 0)?
+        .reshape((1, tokens, text.hidden_size))?
+        .repeat((1, 1, text.hc_count))?
+        .contiguous()?;
+    let input = hc.split(&h)?.input;
+    let started = std::time::Instant::now();
+    let want = candle_core::Module::forward(&block, &input)?;
+    let want: Vec<f32> = want.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+    let candle_ms = started.elapsed().as_millis();
+
+    gdn::configure();
+    let gguf = Gguf::open(gguf_path, &cuda)?;
+    let weights = moe::MoeWeights::load(&gguf, layer, &shapes, &mshapes)?;
+    let x = input.to_dtype(DType::F32)?.contiguous()?;
+    let ring: usize = std::env::var("PROBE_RING")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    let run = |ring: usize| -> Result<(Vec<f32>, u128)> {
+        let mut pf = prefill_moe::PrefillMoe::new(
+            &cuda,
+            &shapes,
+            &mshapes,
+            tokens,
+            ring,
+            experts.max_blob_bytes(),
+        )?;
+        let bo = cuda.alloc_zeros::<f32>(tokens * shapes.n_embd)?;
+        let plan = experts.prefill_layer(layer)?;
+        let resident = plan.resident.iter().filter(|r| r.is_some()).count();
+        // Once to warm the kernels' set-up, then timed.
+        let mut elapsed = 0;
+        for _ in 0..2 {
+            cuda.cuda_stream().synchronize()?;
+            let started = std::time::Instant::now();
+            pf.forward(
+                &cuda,
+                &weights,
+                &plan,
+                &shapes,
+                &mshapes,
+                address(&x)?,
+                tokens,
+                bo.device_ptr(bo.stream()).0,
+            )?;
+            cuda.cuda_stream().synchronize()?;
+            elapsed = started.elapsed().as_micros();
+        }
+        println!(
+            "  ring {ring}: {resident} experts resident, chunk in {:.2} ms",
+            elapsed as f64 / 1e3
+        );
+        Ok((cuda.clone_dtoh(&bo)?, elapsed))
+    };
+    let (got, _) = run(ring)?;
+    let (small, _) = run(2)?;
+    let identical = got == small;
+
+    let n = shapes.n_embd;
+    let mut worst = (0f64, 0usize);
+    for row in 0..tokens {
+        let e = rel(&got[row * n..(row + 1) * n], &want[row * n..(row + 1) * n]);
+        if e > worst.0 {
+            worst = (e, row);
+        }
+    }
+    // Routing agreement with candle's arithmetic (BF16 logits, f32
+    // softmax, descending order).
+    let probs = candle_nn::ops::softmax_last_dim(
+        &input
+            .reshape(((), text.hidden_size))?
+            .matmul(&router_w.t()?)?
+            .to_dtype(DType::F32)?,
+    )?;
+    let order: Vec<Vec<u32>> = probs.arg_sort_last_dim(false)?.to_vec2()?;
+    let mut pf = prefill_moe::PrefillMoe::new(
+        &cuda,
+        &shapes,
+        &mshapes,
+        tokens,
+        ring,
+        experts.max_blob_bytes(),
+    )?;
+    let bo = cuda.alloc_zeros::<f32>(tokens * n)?;
+    pf.forward(
+        &cuda,
+        &weights,
+        &experts.prefill_layer(layer)?,
+        &shapes,
+        &mshapes,
+        address(&x)?,
+        tokens,
+        bo.device_ptr(bo.stream()).0,
+    )?;
+    let (eids, _) = pf.routed(&cuda, tokens, mshapes.k)?;
+    // Routing in f32 from the same input and BF16 weights: which side
+    // of a near-tie each path falls on.
+    let exact: Vec<Vec<u32>> = candle_nn::ops::softmax_last_dim(
+        &x.reshape(((), text.hidden_size))?
+            .matmul(&router_w.to_dtype(DType::F32)?.t()?)?,
+    )?
+    .arg_sort_last_dim(false)?
+    .to_vec2()?;
+    let top = |v: &[u32]| -> Vec<i32> {
+        let mut t: Vec<i32> = v[..mshapes.k].iter().map(|&e| e as i32).collect();
+        t.sort_unstable();
+        t
+    };
+    let (mut engine_off, mut candle_off) = (0, 0);
+    for row in 0..tokens {
+        let mut a: Vec<i32> = eids[row * mshapes.k..(row + 1) * mshapes.k].to_vec();
+        a.sort_unstable();
+        let f = top(&exact[row]);
+        engine_off += usize::from(a != f);
+        candle_off += usize::from(top(&order[row]) != f);
+    }
+    println!(
+        "  against an f32 router: engine differs on {engine_off} rows, candle on {candle_off}"
+    );
+    let mut differ = 0;
+    let (mut same_got, mut same_want) = (Vec::new(), Vec::new());
+    for row in 0..tokens {
+        let mut a: Vec<i32> = eids[row * mshapes.k..(row + 1) * mshapes.k].to_vec();
+        let mut b: Vec<i32> = order[row][..mshapes.k].iter().map(|&e| e as i32).collect();
+        a.sort_unstable();
+        b.sort_unstable();
+        if a == b {
+            same_got.extend_from_slice(&got[row * n..(row + 1) * n]);
+            same_want.extend_from_slice(&want[row * n..(row + 1) * n]);
+        } else {
+            differ += 1;
+        }
+    }
+    // The rows routed alike isolate the arithmetic from routing ties.
+    println!(
+        "  rows routed alike: rel err {:.3e}",
+        rel(&same_got, &same_want)
+    );
+    // A deliberate fault the probe must see: the output of one row in
+    // eight scaled by 0.9.
+    if std::env::var_os("PROBE_FAULT").is_some() {
+        let mut faulty = got.clone();
+        for row in (0..tokens).step_by(8) {
+            faulty[row * n..(row + 1) * n]
+                .iter_mut()
+                .for_each(|v| *v *= 0.9);
+        }
+        println!("  with the fault: rel err {:.3e}", rel(&faulty, &want));
+    }
+    println!(
+        "layer {layer} moe-prefill, {tokens} tokens: rel err {:.3e} overall, worst row {} at {:.3e}; \
+         routing differs on {differ} rows; ring {ring} vs 2 identical: {identical}; candle {candle_ms} ms",
+        rel(&got, &want),
+        worst.1,
+        worst.0
+    );
     Ok(())
 }
 

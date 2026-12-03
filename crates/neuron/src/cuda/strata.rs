@@ -488,4 +488,86 @@ unsafe extern "C" {
         channels: i32,
         stream: *mut c_void,
     ) -> i32;
+
+    // ---- the native prefill's kernels (#428): see prefill_shim.cu.
+    // Each returns 0, a CUDA error code, or -1 with a message from
+    // `neuron_prefill_last_error`.
+    pub fn neuron_prefill_last_error() -> *const c_char;
+    pub fn neuron_prefill_configure();
+    pub fn neuron_prefill_experts_supported(gu_type: i32, d_type: i32) -> i32;
+    pub fn neuron_prefill_act_bytes(rows: i64, cols: i64) -> usize;
+    pub fn neuron_prefill_group_bytes(n: i64, n_expert: i32) -> usize;
+    pub fn neuron_prefill_max_batch() -> i32;
+    pub fn neuron_prefill_quantize_act(
+        x: *const f32,
+        rows: i64,
+        cols: i64,
+        xa: *mut c_void,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn neuron_prefill_route(
+        logits: *const f32,
+        ids: *mut i32,
+        weights: *mut f32,
+        t: i64,
+        n_expert: i64,
+        stream: *mut c_void,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn neuron_prefill_group(
+        ids: *const i32,
+        n: i64,
+        k: i32,
+        n_expert: i32,
+        scratch: *mut c_void,
+        slot: *mut i32,
+        src: *mut i32,
+        stream: *mut c_void,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn neuron_prefill_experts(
+        blobs: *const *const u8,
+        e0: i32,
+        e1: i32,
+        gu_type: i32,
+        d_type: i32,
+        gu_row: usize,
+        d_row: usize,
+        up_off: usize,
+        down_off: usize,
+        n_expert: i32,
+        n: i64,
+        scratch: *const c_void,
+        xa: *const c_void,
+        src: *const i32,
+        ha: *mut c_void,
+        dm: *mut f32,
+        stream: *mut c_void,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn neuron_prefill_moe_combine(
+        dm: *const f32,
+        slot: *const i32,
+        w: *const f32,
+        shared: *const f32,
+        sg: *const f32,
+        bo: *mut f32,
+        t: i64,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn neuron_prefill_dequant_q8_0_f16(
+        blocks: *const c_void,
+        n: i64,
+        out: *mut u16,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn neuron_prefill_to_f16(x: *const f32, y: *mut u16, n: i64, stream: *mut c_void) -> i32;
+    pub fn neuron_prefill_to_bf16(x: *const f32, y: *mut u16, n: i64, stream: *mut c_void) -> i32;
+    pub fn neuron_prefill_swiglu_pair(
+        gate: *const f32,
+        up: *const f32,
+        h16: *mut u16,
+        rows: i64,
+        stream: *mut c_void,
+    ) -> i32;
 }

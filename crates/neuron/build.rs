@@ -84,6 +84,7 @@ fn build_strata_kernels(build_dir: &std::path::Path) {
     println!("cargo:rerun-if-changed=src/cuda/strata_adapter/strata_shim.cu");
     println!("cargo:rerun-if-changed=src/cuda/strata_adapter/strata_probe.cu");
     println!("cargo:rerun-if-changed=src/cuda/strata_adapter/engine_shim.cu");
+    println!("cargo:rerun-if-changed=src/cuda/strata_adapter/prefill_shim.cu");
     println!("cargo:rerun-if-env-changed=CUDA_COMPUTE_CAP");
     let cap = std::env::var("CUDA_COMPUTE_CAP").expect("strata-kernels needs CUDA_COMPUTE_CAP");
     let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -106,6 +107,10 @@ fn build_strata_kernels(build_dir: &std::path::Path) {
         (
             "engine_shim.o".to_string(),
             root.join("src/cuda/strata_adapter/engine_shim.cu"),
+        ),
+        (
+            "prefill_shim.o".to_string(),
+            root.join("src/cuda/strata_adapter/prefill_shim.cu"),
         ),
     ];
     // The experts, then the decode kernels the native engine (#427)
@@ -130,10 +135,29 @@ fn build_strata_kernels(build_dir: &std::path::Path) {
         "qsa",
         "qsa_select",
         "qsa_decode_attn",
+        "router_top10",
     ] {
         sources.push((
             format!("strata_{kernel}.o"),
             vendor.join(format!("src/kernels/cuda/{kernel}.cu")),
+        ));
+    }
+    // The prompt path (#428): the fused int8 experts and the batched
+    // kernels of a chunk, as upstream's CUDA build compiles its prompt
+    // library: `mmq_absent` stands in for llama.cpp's MMQ, which upstream
+    // no longer builds either.
+    for (kernel, ext) in [
+        ("moe_fused", "cu"),
+        ("moe_fused_iq", "cu"),
+        ("moe_helpers", "cu"),
+        ("mmq_absent", "cpp"),
+        ("moe_fp4_tc_absent", "cpp"),
+        ("moe_fp8_mxf_tc_absent", "cpp"),
+        ("kernels", "cu"),
+    ] {
+        sources.push((
+            format!("strata_pf_{kernel}.o"),
+            vendor.join(format!("src/prefill/{kernel}.{ext}")),
         ));
     }
     // Independent translation units, compiled side by side but no more at
@@ -158,8 +182,16 @@ fn build_strata_kernels(build_dir: &std::path::Path) {
                             return done;
                         };
                         let object = build_dir.join(name);
+                        // Upstream builds its prompt library with these;
+                        // the prompt kernels' numbers are its numbers.
+                        let prompt: &[&str] = if name.starts_with("strata_pf_") {
+                            &["--extended-lambda", "-use_fast_math"]
+                        } else {
+                            &[]
+                        };
                         let status = Command::new("nvcc")
                             .args(["-O3", "-DNDEBUG", "-std=c++20"])
+                            .args(prompt)
                             .arg(format!(
                                 "--generate-code=arch=compute_{cap},code=[compute_{cap},sm_{cap}]"
                             ))

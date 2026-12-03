@@ -96,6 +96,26 @@ impl Drop for ExpertSlot {
     }
 }
 
+/// One layer's experts as the native prefill (#428) reads them: the
+/// fused kernels' geometry, the VRAM copies the tier holds (kept alive
+/// while this lives), and the pinned host store the rest stream from.
+pub struct PrefillLayer {
+    pub gu_type: i32,
+    pub d_type: i32,
+    /// Bytes of one gate (or up) row, and of one down row.
+    pub gu_row: usize,
+    pub d_row: usize,
+    /// Where up and down start inside a blob.
+    pub up_off: usize,
+    pub down_off: usize,
+    pub blob_bytes: usize,
+    /// Expert e's VRAM copy, if the tier holds one.
+    pub resident: Vec<Option<u64>>,
+    /// Expert e's blob in the pinned host store, at `host + e * blob_bytes`.
+    pub host: *const u8,
+    _held: Vec<Arc<ExpertSlot>>,
+}
+
 /// Every expert, in page-locked host memory the device reads directly:
 /// a miss is read over PCIe by the expert kernel, with no copy and no
 /// host involvement (#425). One allocation per layer.
@@ -925,6 +945,46 @@ impl GgufExpertSource {
             "peer expert tier filled; its experts decode there"
         );
         Ok(peer)
+    }
+
+    /// Layer `layer`'s experts as the native prefill (#428) reads them.
+    /// Needs device routing, whose pinned host store the experts the
+    /// tier does not hold are streamed from.
+    pub fn prefill_layer(&self, layer: usize) -> Result<PrefillLayer> {
+        let routing = self
+            .routing
+            .as_ref()
+            .context("the native prefill needs NEURON_EXPERT_DEVICE_ROUTING=1")?;
+        let l = self.layers.get(layer).context("no such expert layer")?;
+        let mut held = Vec::new();
+        let resident = (0..routing.experts)
+            .map(|e| {
+                let slot = self
+                    .tier
+                    .as_ref()
+                    .and_then(|t| t.peek(layer as u32, e as u32))?;
+                let address = device_address(&slot.blob);
+                held.push(slot);
+                Some(address)
+            })
+            .collect();
+        Ok(PrefillLayer {
+            gu_type: l.gu_type,
+            d_type: l.d_type,
+            gu_row: l.gate.bytes / self.n_ff,
+            d_row: l.down.bytes / self.n_embd,
+            up_off: l.gate.bytes,
+            down_off: l.gate.bytes + l.up.bytes,
+            blob_bytes: l.blob_bytes,
+            resident,
+            host: routing.store.layers[layer].0.cast_const(),
+            _held: held,
+        })
+    }
+
+    /// The largest expert blob of any layer.
+    pub fn max_blob_bytes(&self) -> usize {
+        self.layers.iter().map(|l| l.blob_bytes).max().unwrap_or(0)
     }
 
     /// Points `layer`/`expert`'s table entry at `address` (queued), and

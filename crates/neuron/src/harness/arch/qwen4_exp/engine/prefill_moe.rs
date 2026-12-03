@@ -1,0 +1,570 @@
+//! A decoder layer's MoE block over a prompt chunk, native (#428).
+//!
+//! The block's input is `T` rows (the hyper-connection's mixed input);
+//! its output the same `T` rows of
+//! `sum_k w[t,k] * expert_k(x[t]) + sigmoid(g . x[t]) * shared(x[t])`.
+//!
+//! - The router is one BF16 GEMM over the chunk, then Strata's batched
+//!   top-10.
+//! - The routed experts run on Strata's fused int8 prompt kernels,
+//!   grouped on the device. Each reads its expert where it is: a VRAM
+//!   tier slot, or a slot of a ring the experts the tier does not hold
+//!   are copied into from the pinned host store, on a copy stream, a
+//!   batch ahead of the launches that read them.
+//! - The shared expert's Q8_0 projections are dequantized to FP16 once
+//!   per chunk and multiplied on the FP16 tensor cores.
+//!
+//! Only the experts the chunk routes to are copied; which those are is
+//! read back once per layer, the one host wait of the block.
+
+use std::ffi::c_void;
+
+use anyhow::{Context, Result, bail, ensure};
+use candle_core::CudaDevice;
+use candle_core::cuda_backend::cudarc::cublas::{result as blas, sys as blas_sys};
+use candle_core::cuda_backend::cudarc::driver::{
+    CudaEvent, CudaSlice, CudaStream, DevicePtr, result as driver,
+};
+
+use super::gdn::GdnShapes;
+use super::moe::{MoeShapes, MoeWeights};
+use crate::cuda::strata as ffi;
+use crate::harness::arch::qwen4_exp::native_experts::PrefillLayer;
+
+const GGML_Q8_0: u32 = 8;
+
+fn address<T>(slice: &CudaSlice<T>) -> u64 {
+    slice.device_ptr(slice.stream()).0
+}
+
+/// Turns a prefill kernel status into an error naming the step.
+pub(crate) fn check(status: i32, what: &str) -> Result<()> {
+    if status == 0 {
+        return Ok(());
+    }
+    // SAFETY: returns a NUL-terminated string owned by the shim.
+    let message =
+        unsafe { std::ffi::CStr::from_ptr(ffi::neuron_prefill_last_error()) }.to_string_lossy();
+    bail!("{what} failed (status {status}): {message}")
+}
+
+/// Selects the fused prompt-expert kernels for every expert pair the
+/// packs use. Idempotent; must run before the first prompt launch.
+pub fn configure() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: sets process-wide kernel selections before any launch.
+    ONCE.call_once(|| unsafe { ffi::neuron_prefill_configure() });
+}
+
+/// Element types of a GEMM operand.
+#[derive(Clone, Copy)]
+enum Elem {
+    F16,
+    Bf16,
+}
+
+impl Elem {
+    fn cuda(self) -> blas_sys::cudaDataType {
+        match self {
+            Elem::F16 => blas_sys::cudaDataType::CUDA_R_16F,
+            Elem::Bf16 => blas_sys::cudaDataType::CUDA_R_16BF,
+        }
+    }
+}
+
+/// `y[t, n] = x[t, k] . w[n, k]^T` (both row-major, `y` f32), on cuBLAS
+/// with f32 accumulation, on the handle's stream.
+#[allow(clippy::too_many_arguments)]
+fn gemm(
+    device: &CudaDevice,
+    elem: Elem,
+    x: u64,
+    w: u64,
+    y: u64,
+    t: usize,
+    n: usize,
+    k: usize,
+) -> Result<()> {
+    let blas_handle = device.cublas_handle();
+    let (alpha, beta) = (1f32, 0f32);
+    // Column-major: y^T (n x t) = w (k x n)^T . x^T (k x t).
+    // SAFETY: `x` holds `t * k`, `w` `n * k` values of `elem`, and `y`
+    // room for `t * n` floats; the handle runs on the caller's stream.
+    unsafe {
+        blas::gemm_ex(
+            *blas_handle.handle(),
+            blas_sys::cublasOperation_t::CUBLAS_OP_T,
+            blas_sys::cublasOperation_t::CUBLAS_OP_N,
+            n as i32,
+            t as i32,
+            k as i32,
+            (&raw const alpha).cast(),
+            w as *const c_void,
+            elem.cuda(),
+            k as i32,
+            x as *const c_void,
+            elem.cuda(),
+            k as i32,
+            (&raw const beta).cast(),
+            y as *mut c_void,
+            blas_sys::cudaDataType::CUDA_R_32F,
+            n as i32,
+            blas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            blas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+        )
+    }
+    .map_err(|e| anyhow::anyhow!("cuBLAS GEMM ({t}x{n}x{k}) failed: {e:?}"))
+}
+
+/// The ring the experts the tier does not hold are copied through, with
+/// an event per slot for "copied" and one for "read".
+struct Ring {
+    slots: CudaSlice<u8>,
+    slot_bytes: usize,
+    copy: std::sync::Arc<CudaStream>,
+    copied: Vec<CudaEvent>,
+    used: Vec<CudaEvent>,
+    /// The next slot to fill.
+    next: usize,
+}
+
+impl Ring {
+    fn new(device: &CudaDevice, slots: usize, blob_bytes: usize) -> Result<Self> {
+        // Slots 256-aligned, so every blob is aligned as the kernels'
+        // staged loads want (an unaligned blob takes a slower kernel).
+        let slot_bytes = blob_bytes.div_ceil(256) * 256;
+        let ctx = device.cuda_stream().context().clone();
+        let copy = ctx.new_stream()?;
+        let mut copied = Vec::with_capacity(slots);
+        let mut used = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            copied.push(ctx.new_event(None)?);
+            used.push(ctx.new_event(None)?);
+        }
+        Ok(Self {
+            // SAFETY: every slot is written by a copy before a kernel
+            // reads it, ordered by the slot's events.
+            slots: unsafe { device.alloc::<u8>(slots * slot_bytes)? },
+            slot_bytes,
+            copy,
+            copied,
+            used,
+            next: 0,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.copied.len()
+    }
+
+    /// Queues expert `e`'s blob into the next slot: after the last
+    /// launch that read the slot, on the copy stream. Returns the slot.
+    fn fill(&mut self, layer: &PrefillLayer, e: usize) -> Result<usize> {
+        let slot = self.next;
+        self.next = (self.next + 1) % self.len();
+        self.copy.wait(&self.used[slot])?;
+        let dst = address(&self.slots) + (slot * self.slot_bytes) as u64;
+        // SAFETY: the pinned host store holds every expert of the layer,
+        // `blob_bytes` apart, for the life of the model.
+        let src = unsafe {
+            std::slice::from_raw_parts(layer.host.add(e * layer.blob_bytes), layer.blob_bytes)
+        };
+        // SAFETY: `dst` is a slot of `slot_bytes >= blob_bytes` bytes.
+        unsafe { driver::memcpy_htod_async(dst, src, self.copy.cu_stream()) }?;
+        self.copied[slot].record(&self.copy)?;
+        Ok(slot)
+    }
+
+    fn address(&self, slot: usize) -> u64 {
+        address(&self.slots) + (slot * self.slot_bytes) as u64
+    }
+}
+
+/// Buffers for chunks of up to `cap` tokens, allocated once.
+pub struct PrefillMoe {
+    cap: usize,
+    x16: CudaSlice<u16>,
+    logits: CudaSlice<f32>,
+    ids: CudaSlice<i32>,
+    w: CudaSlice<f32>,
+    xa: CudaSlice<u8>,
+    group: CudaSlice<u8>,
+    slot: CudaSlice<i32>,
+    src: CudaSlice<i32>,
+    ha: CudaSlice<u8>,
+    dm: CudaSlice<f32>,
+    xh: CudaSlice<u16>,
+    wq: CudaSlice<u16>,
+    gate: CudaSlice<f32>,
+    up: CudaSlice<f32>,
+    h16: CudaSlice<u16>,
+    shared: CudaSlice<f32>,
+    sg: CudaSlice<f32>,
+    ring: Ring,
+    max_batch: usize,
+}
+
+impl PrefillMoe {
+    /// `ring_slots` expert slots of `max_blob` bytes each stage the
+    /// experts the tier does not hold.
+    pub fn new(
+        device: &CudaDevice,
+        s: &GdnShapes,
+        m: &MoeShapes,
+        cap: usize,
+        ring_slots: usize,
+        max_blob: usize,
+    ) -> Result<Self> {
+        configure();
+        ensure!(ring_slots >= 2, "the expert ring needs at least two slots");
+        let (n, rows) = (s.n_embd, cap * m.k);
+        // SAFETY: pure functions of their arguments.
+        let (xa_bytes, group_bytes, ha_bytes, max_batch) = unsafe {
+            (
+                ffi::neuron_prefill_act_bytes(cap as i64, n as i64),
+                ffi::neuron_prefill_group_bytes(rows as i64, m.experts as i32),
+                ffi::neuron_prefill_act_bytes(rows as i64, m.n_ff as i64),
+                ffi::neuron_prefill_max_batch() as usize,
+            )
+        };
+        // SAFETY (all allocations): every buffer is written by the step
+        // that produces it before any step reads it.
+        unsafe {
+            Ok(Self {
+                cap,
+                x16: device.alloc::<u16>(cap * n)?,
+                logits: device.alloc::<f32>(cap * m.experts)?,
+                ids: device.alloc::<i32>(rows)?,
+                w: device.alloc::<f32>(rows)?,
+                xa: device.alloc::<u8>(xa_bytes)?,
+                group: device.alloc::<u8>(group_bytes)?,
+                slot: device.alloc::<i32>(rows)?,
+                src: device.alloc::<i32>(rows)?,
+                ha: device.alloc::<u8>(ha_bytes)?,
+                dm: device.alloc::<f32>(rows * n)?,
+                xh: device.alloc::<u16>(cap * n)?,
+                wq: device.alloc::<u16>(n * m.n_ff)?,
+                gate: device.alloc::<f32>(cap * m.n_ff)?,
+                up: device.alloc::<f32>(cap * m.n_ff)?,
+                h16: device.alloc::<u16>(cap * m.n_ff)?,
+                shared: device.alloc::<f32>(cap * n)?,
+                sg: device.alloc::<f32>(cap)?,
+                ring: Ring::new(device, ring_slots, max_blob)?,
+                max_batch,
+            })
+        }
+    }
+
+    /// The routing of the last chunk: `(ids, weights)`, `T * k` each.
+    pub fn routed(&self, device: &CudaDevice, t: usize, k: usize) -> Result<(Vec<i32>, Vec<f32>)> {
+        Ok((
+            device.clone_dtoh(&self.ids.slice(..t * k))?,
+            device.clone_dtoh(&self.w.slice(..t * k))?,
+        ))
+    }
+
+    /// The MoE block of one layer over `t` rows: `x` is `(t, n_embd)`
+    /// f32, `bo` receives `(t, n_embd)` f32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward(
+        &mut self,
+        device: &CudaDevice,
+        w: &MoeWeights,
+        experts: &PrefillLayer,
+        s: &GdnShapes,
+        m: &MoeShapes,
+        x: u64,
+        t: usize,
+        bo: u64,
+    ) -> Result<()> {
+        ensure!(
+            (1..=self.cap).contains(&t),
+            "chunk of {t} tokens, buffers hold {}",
+            self.cap
+        );
+        ensure!(
+            experts.blob_bytes <= self.ring.slot_bytes,
+            "an expert blob of {} bytes does not fit a {}-byte ring slot",
+            experts.blob_bytes,
+            self.ring.slot_bytes
+        );
+        // SAFETY: a pure function of its arguments.
+        ensure!(
+            unsafe { ffi::neuron_prefill_experts_supported(experts.gu_type, experts.d_type) } != 0,
+            "no fused prompt kernels for expert types {}/{}",
+            experts.gu_type,
+            experts.d_type
+        );
+        for p in [&w.shared_gate, &w.shared_up, &w.shared_down] {
+            ensure!(
+                p.ggml_type == GGML_Q8_0,
+                "the shared expert's projections are type {}, the prompt path reads Q8_0",
+                p.ggml_type
+            );
+        }
+        let (n, k, rows) = (s.n_embd, m.k, t * m.k);
+        let stream = device.cuda_stream().cu_stream() as *mut c_void;
+
+        // ---- router: BF16 logits, then the top-10 of each row.
+        // SAFETY (this block): every pointer is a live buffer sized in
+        // `new` for `cap >= t` rows, and every launch is on `stream`.
+        unsafe {
+            check(
+                ffi::neuron_prefill_to_bf16(
+                    x as *const f32,
+                    address(&self.x16) as *mut u16,
+                    (t * n) as i64,
+                    stream,
+                ),
+                "router input",
+            )?;
+        }
+        gemm(
+            device,
+            Elem::Bf16,
+            address(&self.x16),
+            w.router.address(),
+            address(&self.logits),
+            t,
+            m.experts,
+            n,
+        )?;
+        // SAFETY: as above.
+        unsafe {
+            check(
+                ffi::neuron_prefill_route(
+                    address(&self.logits) as *const f32,
+                    address(&self.ids) as *mut i32,
+                    address(&self.w) as *mut f32,
+                    t as i64,
+                    m.experts as i64,
+                    stream,
+                ),
+                "route",
+            )?;
+            check(
+                ffi::neuron_prefill_quantize_act(
+                    x as *const f32,
+                    t as i64,
+                    n as i64,
+                    address(&self.xa) as *mut c_void,
+                    stream,
+                ),
+                "expert input",
+            )?;
+            check(
+                ffi::neuron_prefill_group(
+                    address(&self.ids) as *const i32,
+                    rows as i64,
+                    k as i32,
+                    m.experts as i32,
+                    address(&self.group) as *mut c_void,
+                    address(&self.slot) as *mut i32,
+                    address(&self.src) as *mut i32,
+                    stream,
+                ),
+                "group",
+            )?;
+        }
+
+        // Which experts the chunk routes to: the block's one host wait.
+        let ids = device.clone_dtoh(&self.ids.slice(..rows))?;
+        let mut routed = vec![false; m.experts];
+        for &e in &ids {
+            *routed
+                .get_mut(e as usize)
+                .context("the router chose an expert out of range")? = true;
+        }
+
+        // ---- the shared expert, queued before the routed experts so it
+        // runs while the first copies land.
+        self.shared_expert(device, w, s, m, x, t, stream)?;
+
+        // ---- routed experts, in id order, a batch per launch. A batch
+        // streams at most half the ring, so the next batch's copies run
+        // while this one computes.
+        let per_batch_copies = (self.ring.len() / 2).max(1);
+        let mut blobs: Vec<*const u8> = Vec::with_capacity(self.max_batch);
+        let mut e = 0;
+        while e < m.experts {
+            blobs.clear();
+            let e0 = e;
+            let mut filled = Vec::new();
+            while e < m.experts && e - e0 < self.max_batch {
+                if !routed[e] {
+                    // Never read (the expert has no rows), but the
+                    // kernels' staged loads check every pointer of the
+                    // batch is device memory: any slot will do.
+                    blobs.push(self.ring.address(0) as *const u8);
+                } else if let Some(address) = experts.resident[e] {
+                    blobs.push(address as *const u8);
+                } else {
+                    if filled.len() == per_batch_copies {
+                        break;
+                    }
+                    let slot = self.ring.fill(experts, e)?;
+                    filled.push(slot);
+                    blobs.push(self.ring.address(slot) as *const u8);
+                }
+                e += 1;
+            }
+            // One copy stream, in order: the batch's last copy covers
+            // the others.
+            if let Some(&last) = filled.last() {
+                device.cuda_stream().wait(&self.ring.copied[last])?;
+            }
+            // SAFETY: `blobs` holds `e - e0` pointers, each a live blob
+            // (tier slot or filled ring slot), or for an expert with no
+            // rows any slot, never read; the buffers are sized for `cap` tokens.
+            unsafe {
+                check(
+                    ffi::neuron_prefill_experts(
+                        blobs.as_ptr(),
+                        e0 as i32,
+                        e as i32,
+                        experts.gu_type,
+                        experts.d_type,
+                        experts.gu_row,
+                        experts.d_row,
+                        experts.up_off,
+                        experts.down_off,
+                        m.experts as i32,
+                        rows as i64,
+                        address(&self.group) as *const c_void,
+                        address(&self.xa) as *const c_void,
+                        address(&self.src) as *const i32,
+                        address(&self.ha) as *mut c_void,
+                        address(&self.dm) as *mut f32,
+                        stream,
+                    ),
+                    "routed experts",
+                )?;
+            }
+            for slot in filled {
+                self.ring.used[slot].record(&device.cuda_stream())?;
+            }
+        }
+
+        // SAFETY: as above.
+        unsafe {
+            check(
+                ffi::neuron_prefill_moe_combine(
+                    address(&self.dm) as *const f32,
+                    address(&self.slot) as *const i32,
+                    address(&self.w) as *const f32,
+                    address(&self.shared) as *const f32,
+                    address(&self.sg) as *const f32,
+                    bo as *mut f32,
+                    t as i64,
+                    stream,
+                ),
+                "moe combine",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `shared = down(SiLU(gate x) * up x)` and its gate logit `sg = g . x`,
+    /// over `t` rows. The combine applies the sigmoid.
+    #[allow(clippy::too_many_arguments)]
+    fn shared_expert(
+        &mut self,
+        device: &CudaDevice,
+        w: &MoeWeights,
+        s: &GdnShapes,
+        m: &MoeShapes,
+        x: u64,
+        t: usize,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let (n, ff) = (s.n_embd, m.n_ff);
+        let dequant = |src: u64, values: usize, dst: u64| -> Result<()> {
+            // SAFETY: `src` holds `values` Q8_0 values and `dst` room for
+            // as many halves.
+            check(
+                unsafe {
+                    ffi::neuron_prefill_dequant_q8_0_f16(
+                        src as *const c_void,
+                        values as i64,
+                        dst as *mut u16,
+                        stream,
+                    )
+                },
+                "shared expert dequant",
+            )
+        };
+        // SAFETY: `x` holds `t * n` floats, `xh` room for as many halves.
+        check(
+            unsafe {
+                ffi::neuron_prefill_to_f16(
+                    x as *const f32,
+                    address(&self.xh) as *mut u16,
+                    (t * n) as i64,
+                    stream,
+                )
+            },
+            "shared expert input",
+        )?;
+        // One scratch serves all three projections: each dequant is
+        // queued after the GEMM that read the previous one.
+        let wq = address(&self.wq);
+        dequant(w.shared_gate.address(), n * ff, wq)?;
+        gemm(
+            device,
+            Elem::F16,
+            address(&self.xh),
+            wq,
+            address(&self.gate),
+            t,
+            ff,
+            n,
+        )?;
+        dequant(w.shared_up.address(), n * ff, wq)?;
+        gemm(
+            device,
+            Elem::F16,
+            address(&self.xh),
+            wq,
+            address(&self.up),
+            t,
+            ff,
+            n,
+        )?;
+        // SAFETY: `gate` and `up` hold `t * ff` floats, `h16` as many halves.
+        check(
+            unsafe {
+                ffi::neuron_prefill_swiglu_pair(
+                    address(&self.gate) as *const f32,
+                    address(&self.up) as *const f32,
+                    address(&self.h16) as *mut u16,
+                    t as i64,
+                    stream,
+                )
+            },
+            "shared expert swiglu",
+        )?;
+        dequant(w.shared_down.address(), ff * n, wq)?;
+        gemm(
+            device,
+            Elem::F16,
+            address(&self.h16),
+            wq,
+            address(&self.shared),
+            t,
+            n,
+            ff,
+        )?;
+        // The gate logit, `t x 1`, from the BF16 router input.
+        gemm(
+            device,
+            Elem::Bf16,
+            address(&self.x16),
+            w.shared_scale.address(),
+            address(&self.sg),
+            t,
+            1,
+            n,
+        )?;
+        Ok(())
+    }
+}

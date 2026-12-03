@@ -21,3 +21,14 @@ engine, unmodified: `native_gdn`, `native_gdn_preprocess`, `fused_gdn`,
 (`engine/src/kernels/cuda/`),
 with the headers they include. neuron calls them through
 `src/cuda/strata_adapter/engine_shim.cu`.
+
+## Prompt kernels for the native prefill (#428)
+
+Added from the same Strata revision, unmodified: the fused int8 prompt
+experts (`moe_fused`, `moe_fused_iq`, `moe_helpers`), the absent stubs
+upstream's CUDA build links in their place (`mmq_absent`,
+`moe_fp4_tc_absent`, `moe_fp8_mxf_tc_absent`), the batched prompt
+kernels (`engine/src/prefill/kernels.cu`) and `router_top10`, with the
+headers they include. Upstream's HIP-only prompt kernels are not
+vendored. neuron calls them through
+`src/cuda/strata_adapter/prefill_shim.cu`.
