@@ -818,6 +818,10 @@ impl NativeDecoder {
 
     /// Clears every sequence state, in place, for a new request.
     pub fn reset(&mut self) -> Result<()> {
+        // A new sequence has no image: a delta an earlier sequence's
+        // image left must not reach this one's positions (the prefill
+        // refuses a nonzero delta; decode would shift every position).
+        self.set_rope_delta(0)?;
         self.ple.clear(&self.device)?;
         for layer in &mut self.layers {
             match &mut layer.mixer {
