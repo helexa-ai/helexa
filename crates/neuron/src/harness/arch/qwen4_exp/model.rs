@@ -172,6 +172,12 @@ struct NativeDecode {
     active: bool,
     /// Probes switch it off to run candle's own decode beside it.
     enabled: bool,
+    /// The native prefill (#428), with its chunk size: `None` leaves
+    /// prompts to candle. `NEURON_NATIVE_PREFILL=1` turns it on, chunked
+    /// by `NEURON_PREFILL_CHUNK_TOKENS` (2048).
+    prefill_chunk: Option<usize>,
+    /// Cells the engine holds while active.
+    len: usize,
 }
 
 /// The vision tower and the device it runs on, which need not be the
@@ -429,10 +435,20 @@ impl Qwen4ExpForCausalLM {
     /// single-token forward runs on it.
     #[cfg(feature = "strata-kernels")]
     pub fn attach_native_decoder(&mut self, decoder: super::engine::decoder::NativeDecoder) {
+        let prefill_chunk =
+            (std::env::var("NEURON_NATIVE_PREFILL").as_deref() == Ok("1")).then(|| {
+                std::env::var("NEURON_PREFILL_CHUNK_TOKENS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&n: &usize| n > 0)
+                    .unwrap_or(2048)
+            });
         self.native = Some(NativeDecode {
             decoder,
             active: false,
             enabled: true,
+            prefill_chunk,
+            len: 0,
         });
     }
 
@@ -442,6 +458,14 @@ impl Qwen4ExpForCausalLM {
     pub fn set_native_decode(&mut self, on: bool) {
         if let Some(native) = &mut self.native {
             native.enabled = on;
+        }
+    }
+
+    /// Turns the native prefill (#428) on with a chunk size, or off.
+    #[cfg(feature = "strata-kernels")]
+    pub fn set_native_prefill(&mut self, chunk: Option<usize>) {
+        if let Some(native) = &mut self.native {
+            native.prefill_chunk = chunk;
         }
     }
 
@@ -469,6 +493,17 @@ impl Qwen4ExpForCausalLM {
             return Ok(None);
         }
         let (batch, seq_len) = input_ids.dims2()?;
+        if batch == 1
+            && seq_len > 1
+            && let Some(chunk) = native.prefill_chunk
+            && self.mrope.is_none()
+            && self.rope_delta == 0
+            && offset + seq_len <= native.decoder.max_len()
+        {
+            return self
+                .native_prefill(native, input_ids, offset, chunk)
+                .map(Some);
+        }
         if batch != 1 || seq_len != 1 {
             ensure!(
                 !native.active,
@@ -509,9 +544,98 @@ impl Qwen4ExpForCausalLM {
         self.ngram_step_into(token, dec.ple_input())?;
         dec.adapt()?;
         dec.run_step()?;
+        native.len = offset + 1;
         let logits = dec.logits()?;
         let vocab = logits.len();
         Ok(Some(Tensor::from_vec(logits, (1, 1, vocab), &self.device)?))
+    }
+
+    /// A text prompt chunk on the native prefill (#428). The engine takes
+    /// the sequence first: zeroed for a new one, from candle's state for
+    /// one candle holds (a restored prefix).
+    #[cfg(feature = "strata-kernels")]
+    fn native_prefill(
+        &mut self,
+        native: &mut NativeDecode,
+        input_ids: &Tensor,
+        offset: usize,
+        chunk: usize,
+    ) -> Result<Tensor> {
+        let dec = &mut native.decoder;
+        if !native.active {
+            if offset == 0 {
+                dec.reset()?;
+            } else {
+                self.hand_over(dec, offset)?;
+            }
+            native.active = true;
+        } else {
+            ensure!(
+                native.len == offset,
+                "the engine holds {} cells, the chunk starts at {offset}",
+                native.len
+            );
+        }
+        let ids = input_ids.flatten_all()?.to_vec1::<u32>()?;
+        let ngram = self
+            .ngram
+            .as_mut()
+            .context("the native engine needs a PLE layer")?
+            .forward(
+                &[ids.iter().map(|&i| i64::from(i)).collect()],
+                &self.device,
+                DType::F32,
+            )?
+            .squeeze(0)?
+            .contiguous()?;
+        if let Err(e) = dec.prefill(&ids, offset, &ngram, chunk) {
+            // Part-written: the sequence must start again.
+            native.active = false;
+            return Err(e);
+        }
+        native.len = offset + ids.len();
+        let logits = dec.logits()?;
+        let vocab = logits.len();
+        Ok(Tensor::from_vec(logits, (1, 1, vocab), &self.device)?)
+    }
+
+    /// The engine's state at `len` cells, as a candle snapshot.
+    #[cfg(feature = "strata-kernels")]
+    fn native_snapshot(&self, native: &NativeDecode) -> Result<KvCacheSnapshot> {
+        use crate::harness::arch::snapshot::LayerKvSnapshot;
+        let dec = &native.decoder;
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for i in 0..self.layers.len() {
+            layers.push(match dec.layer_is_linear(i) {
+                Some(true) => {
+                    let (conv, rec) = dec.export_linear(i, self.dtype)?;
+                    LayerKvSnapshot::Linear {
+                        conv_state: Some(conv),
+                        recurrent_state: Some(rec),
+                    }
+                }
+                Some(false) => {
+                    let (k, v, keys) = dec.export_full(i, native.len, self.dtype)?;
+                    LayerKvSnapshot::FullSparse {
+                        kv: Some((k, v)),
+                        indexer_keys: Some(keys),
+                    }
+                }
+                None => anyhow::bail!("the engine has no layer {i}"),
+            });
+        }
+        let ple = match &self.ngram {
+            Some(n) => Some(PleSnapshot {
+                conv_state: Some(dec.export_ple(self.dtype)?),
+                carried_ids: n.snapshot(),
+            }),
+            None => None,
+        };
+        Ok(KvCacheSnapshot {
+            layers,
+            rope_delta: 0,
+            ple,
+        })
     }
 
     /// Returns the engine's state at `offset` positions to candle's layers.
@@ -910,9 +1034,16 @@ impl Qwen4ExpForCausalLM {
     pub fn snapshot_kv_cache(&self) -> candle_core::Result<KvCacheSnapshot> {
         // While the native engine holds the sequence, candle's state stops
         // at the hand-over: a snapshot of it would be stale.
+        // While the native engine holds the sequence, the snapshot is its
+        // state: candle's stopped at the hand-over (or never started).
         #[cfg(feature = "strata-kernels")]
-        if self.native.as_ref().is_some_and(|n| n.active) {
-            candle_core::bail!("the native engine holds this sequence; no candle snapshot");
+        if let Some(native) = self.native.as_ref().filter(|n| n.active) {
+            if self.mrope.is_some() {
+                candle_core::bail!("a sequence with an image has no snapshot");
+            }
+            return self
+                .native_snapshot(native)
+                .map_err(|e| candle_core::Error::Msg(format!("native snapshot: {e:#}")));
         }
         // A sequence with an image needs its M-RoPE record to resume,
         // which a snapshot does not carry; image requests bypass the

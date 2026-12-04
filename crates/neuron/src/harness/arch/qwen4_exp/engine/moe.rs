@@ -35,10 +35,10 @@ pub struct MoeShapes {
 }
 
 pub struct MoeWeights {
-    hc_norm: DeviceTensor,
-    hc_down: DeviceTensor,
-    hc_up: DeviceTensor,
-    hc_inject: DeviceTensor,
+    pub(crate) hc_norm: DeviceTensor,
+    pub(crate) hc_down: DeviceTensor,
+    pub(crate) hc_up: DeviceTensor,
+    pub(crate) hc_inject: DeviceTensor,
     pub(crate) router: DeviceTensor,
     pub(crate) shared_gate: DeviceTensor,
     pub(crate) shared_up: DeviceTensor,

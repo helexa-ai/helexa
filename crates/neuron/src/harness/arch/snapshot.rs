@@ -74,6 +74,41 @@ pub struct KvCacheSnapshot {
 }
 
 impl KvCacheSnapshot {
+    /// Every tensor the snapshot holds, labelled by layer and part, in a
+    /// fixed order: for comparing two snapshots of one sequence.
+    pub fn labelled_tensors(&self) -> Vec<(String, Tensor)> {
+        let mut out = Vec::new();
+        for (i, layer) in self.layers.iter().enumerate() {
+            let mut push = |part: &str, t: &Option<Tensor>| {
+                if let Some(t) = t {
+                    out.push((format!("layer {i} {part}"), t.clone()));
+                }
+            };
+            match layer {
+                LayerKvSnapshot::Full(kv) => {
+                    push("k", &kv.as_ref().map(|kv| kv.0.clone()));
+                    push("v", &kv.as_ref().map(|kv| kv.1.clone()));
+                }
+                LayerKvSnapshot::Linear {
+                    conv_state,
+                    recurrent_state,
+                } => {
+                    push("conv", conv_state);
+                    push("recurrent", recurrent_state);
+                }
+                LayerKvSnapshot::FullSparse { kv, indexer_keys } => {
+                    push("k", &kv.as_ref().map(|kv| kv.0.clone()));
+                    push("v", &kv.as_ref().map(|kv| kv.1.clone()));
+                    push("indexer keys", indexer_keys);
+                }
+            }
+        }
+        if let Some(t) = self.ple.as_ref().and_then(|p| p.conv_state.clone()) {
+            out.push(("ple conv".into(), t));
+        }
+        out
+    }
+
     /// Number of layer snapshots held (test/diagnostic helper).
     pub fn layer_count(&self) -> usize {
         self.layers.len()

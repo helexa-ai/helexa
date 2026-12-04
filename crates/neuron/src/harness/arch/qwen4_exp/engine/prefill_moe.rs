@@ -22,9 +22,7 @@ use std::ffi::c_void;
 use anyhow::{Context, Result, bail, ensure};
 use candle_core::CudaDevice;
 use candle_core::cuda_backend::cudarc::cublas::{result as blas, sys as blas_sys};
-use candle_core::cuda_backend::cudarc::driver::{
-    CudaEvent, CudaSlice, CudaStream, DevicePtr, result as driver,
-};
+use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr, result as driver, sys};
 
 use super::gdn::GdnShapes;
 use super::moe::{MoeShapes, MoeWeights};
@@ -54,6 +52,17 @@ pub fn configure() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: sets process-wide kernel selections before any launch.
     ONCE.call_once(|| unsafe { ffi::neuron_prefill_configure() });
+}
+
+impl MoeWeights {
+    pub(crate) fn hc(&self) -> super::prefill_hc::HcWeights<'_> {
+        super::prefill_hc::HcWeights {
+            norm: &self.hc_norm,
+            down: &self.hc_down,
+            up: &self.hc_up,
+            inject: &self.hc_inject,
+        }
+    }
 }
 
 /// Element types of a GEMM operand.
@@ -134,14 +143,28 @@ pub(super) fn gemm_ld(
 
 /// The ring the experts the tier does not hold are copied through, with
 /// an event per slot for "copied" and one for "read".
+///
+/// The copy stream and the events are the driver's, not cudarc's: a
+/// second cudarc stream turns on cudarc's cross-stream event waits for
+/// the whole context, and a decode step captured into a graph after it
+/// would then wait on events recorded outside the capture, which
+/// invalidates the capture.
 struct Ring {
     slots: CudaSlice<u8>,
     slot_bytes: usize,
-    copy: std::sync::Arc<CudaStream>,
-    copied: Vec<CudaEvent>,
-    used: Vec<CudaEvent>,
+    copy: sys::CUstream,
+    copied: Vec<sys::CUevent>,
+    used: Vec<sys::CUevent>,
     /// The next slot to fill.
     next: usize,
+}
+
+fn driver_check(status: sys::CUresult, what: &str) -> Result<()> {
+    ensure!(
+        status == sys::CUresult::CUDA_SUCCESS,
+        "{what} failed with CUDA status {status:?}"
+    );
+    Ok(())
 }
 
 impl Ring {
@@ -149,24 +172,57 @@ impl Ring {
         // Slots 256-aligned, so every blob is aligned as the kernels'
         // staged loads want (an unaligned blob takes a slower kernel).
         let slot_bytes = blob_bytes.div_ceil(256) * 256;
-        let ctx = device.cuda_stream().context().clone();
-        let copy = ctx.new_stream()?;
-        let mut copied = Vec::with_capacity(slots);
-        let mut used = Vec::with_capacity(slots);
-        for _ in 0..slots {
-            copied.push(ctx.new_event(None)?);
-            used.push(ctx.new_event(None)?);
-        }
-        Ok(Self {
+        device.cuda_stream().context().bind_to_thread()?;
+        let mut ring = Self {
             // SAFETY: every slot is written by a copy before a kernel
             // reads it, ordered by the slot's events.
             slots: unsafe { device.alloc::<u8>(slots * slot_bytes)? },
             slot_bytes,
-            copy,
-            copied,
-            used,
+            copy: std::ptr::null_mut(),
+            copied: Vec::with_capacity(slots),
+            used: Vec::with_capacity(slots),
             next: 0,
-        })
+        };
+        // SAFETY: each call writes one new handle, owned by `ring` and
+        // destroyed in its `Drop`, which runs whatever fails below.
+        unsafe {
+            driver_check(
+                sys::cuStreamCreate(
+                    &raw mut ring.copy,
+                    sys::CUstream_flags::CU_STREAM_NON_BLOCKING as u32,
+                ),
+                "copy stream",
+            )?;
+            for _ in 0..slots {
+                for list in [&mut ring.copied, &mut ring.used] {
+                    let mut event = std::ptr::null_mut();
+                    driver_check(
+                        sys::cuEventCreate(
+                            &raw mut event,
+                            sys::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32,
+                        ),
+                        "ring event",
+                    )?;
+                    list.push(event);
+                }
+            }
+        }
+        Ok(ring)
+    }
+
+    /// `stream` waits for `event`.
+    fn wait(stream: sys::CUstream, event: sys::CUevent) -> Result<()> {
+        // SAFETY: both handles are live.
+        driver_check(
+            unsafe { sys::cuStreamWaitEvent(stream, event, 0) },
+            "event wait",
+        )
+    }
+
+    /// `event` records `stream`'s work so far.
+    fn record(event: sys::CUevent, stream: sys::CUstream) -> Result<()> {
+        // SAFETY: both handles are live.
+        driver_check(unsafe { sys::cuEventRecord(event, stream) }, "event record")
     }
 
     fn len(&self) -> usize {
@@ -178,7 +234,7 @@ impl Ring {
     fn fill(&mut self, layer: &PrefillLayer, e: usize) -> Result<usize> {
         let slot = self.next;
         self.next = (self.next + 1) % self.len();
-        self.copy.wait(&self.used[slot])?;
+        Self::wait(self.copy, self.used[slot])?;
         let dst = address(&self.slots) + (slot * self.slot_bytes) as u64;
         // SAFETY: the pinned host store holds every expert of the layer,
         // `blob_bytes` apart, for the life of the model.
@@ -186,13 +242,39 @@ impl Ring {
             std::slice::from_raw_parts(layer.host.add(e * layer.blob_bytes), layer.blob_bytes)
         };
         // SAFETY: `dst` is a slot of `slot_bytes >= blob_bytes` bytes.
-        unsafe { driver::memcpy_htod_async(dst, src, self.copy.cu_stream()) }?;
-        self.copied[slot].record(&self.copy)?;
+        unsafe { driver::memcpy_htod_async(dst, src, self.copy) }?;
+        Self::record(self.copied[slot], self.copy)?;
         Ok(slot)
     }
 
     fn address(&self, slot: usize) -> u64 {
         address(&self.slots) + (slot * self.slot_bytes) as u64
+    }
+}
+
+// SAFETY: the stream and events are driver handles, valid from any
+// thread with the context current; the ring is driven from one thread at
+// a time (`&mut self` to fill it), and only reads addresses through `&self`.
+unsafe impl Send for Ring {}
+// SAFETY: as above.
+unsafe impl Sync for Ring {}
+
+impl Drop for Ring {
+    fn drop(&mut self) {
+        // SAFETY: the handles were created by `new` and are destroyed
+        // once; the copy stream is drained first so no copy outlives the
+        // slots it writes.
+        unsafe {
+            if !self.copy.is_null() {
+                let _ = sys::cuStreamSynchronize(self.copy);
+            }
+            for &event in self.copied.iter().chain(&self.used) {
+                let _ = sys::cuEventDestroy_v2(event);
+            }
+            if !self.copy.is_null() {
+                let _ = sys::cuStreamDestroy_v2(self.copy);
+            }
+        }
     }
 }
 
@@ -320,6 +402,7 @@ impl PrefillMoe {
         }
         let (n, k, rows) = (s.n_embd, m.k, t * m.k);
         let stream = device.cuda_stream().cu_stream() as *mut c_void;
+        let main = device.cuda_stream().cu_stream();
 
         // ---- router: BF16 logits, then the top-10 of each row.
         // SAFETY (this block): every pointer is a live buffer sized in
@@ -427,7 +510,7 @@ impl PrefillMoe {
             // One copy stream, in order: the batch's last copy covers
             // the others.
             if let Some(&last) = filled.last() {
-                device.cuda_stream().wait(&self.ring.copied[last])?;
+                Ring::wait(main, self.ring.copied[last])?;
             }
             // SAFETY: `blobs` holds `e - e0` pointers, each a live blob
             // (tier slot or filled ring slot), or for an expert with no
@@ -457,7 +540,7 @@ impl PrefillMoe {
                 )?;
             }
             for slot in filled {
-                self.ring.used[slot].record(&device.cuda_stream())?;
+                Ring::record(self.ring.used[slot], main)?;
             }
         }
 

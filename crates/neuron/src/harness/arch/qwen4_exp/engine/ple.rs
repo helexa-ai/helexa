@@ -150,6 +150,41 @@ impl PleNative {
                 "PLE input copy",
             )?;
         }
+        self.block(residual, stream)
+    }
+
+    /// The block for `t` consecutive tokens of a prompt chunk, one at a
+    /// time (the conv history is a recurrence): `rows` holds their n-gram
+    /// rows (`t * n_embd` f32 on the device), `residual` their residual
+    /// rows, updated in place.
+    pub fn forward_rows(
+        &self,
+        rows: u64,
+        residual: u64,
+        t: usize,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let row = (self.n_embd * 4) as u64;
+        for i in 0..t as u64 {
+            // SAFETY: `rows` holds `t` rows of `n_embd` f32, `emb` one.
+            unsafe {
+                check(
+                    ffi::neuron_prefill_copy(
+                        address(&self.emb) as *mut c_void,
+                        (rows + i * row) as *const c_void,
+                        row,
+                        stream,
+                    ),
+                    "PLE row copy",
+                )?;
+            }
+            self.block(residual + i * (self.wide * 4) as u64, stream)?;
+        }
+        Ok(())
+    }
+
+    /// The block over the input already in `emb`.
+    fn block(&self, residual: u64, stream: *mut c_void) -> Result<()> {
         quantize(
             address(&self.emb),
             self.n_embd,

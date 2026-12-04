@@ -19,6 +19,10 @@ use super::attn::{self, AttnCache, AttnScratch, AttnShapes, AttnWeights};
 use super::gdn::{self, GdnScratch, GdnShapes, GdnState, GdnWeights, check};
 use super::moe::{self, MoeScratch, MoeShapes, MoeWeights};
 use super::ple::PleNative;
+use super::prefill_gdn::PrefillGdn;
+use super::prefill_hc::ChunkHc;
+use super::prefill_moe::PrefillMoe;
+use super::prefill_qsa::PrefillQsa;
 use super::weights::{DeviceTensor, Gguf};
 use crate::cuda::strata as ffi;
 use crate::harness::arch::qwen4_exp::config::TextConfig;
@@ -53,6 +57,19 @@ struct Layer {
 pub struct SharedWeights {
     pub embed: Tensor,
     pub head: Tensor,
+}
+
+/// The prompt path's chunk buffers (#428), allocated on the first prefill.
+struct Prefill {
+    cap: usize,
+    hc: ChunkHc,
+    gdn: PrefillGdn,
+    qsa: PrefillQsa,
+    moe: PrefillMoe,
+    /// The chunk's residual, `[t][hc * n_embd]`.
+    r: CudaSlice<f32>,
+    ids: CudaSlice<i32>,
+    emb: CudaSlice<f32>,
 }
 
 /// Pinned host memory the step inputs are copied from.
@@ -106,6 +123,7 @@ pub struct NativeDecoder {
     step: CudaSlice<i32>,
     host_step: HostStep,
     vocab: usize,
+    prefill: Option<Prefill>,
 }
 
 fn row_bytes(ggml_type: u32, n: u64) -> usize {
@@ -215,6 +233,7 @@ impl NativeDecoder {
             step: device.alloc_zeros::<i32>(STEP_SLOTS)?,
             host_step: HostStep(host),
             vocab: cfg.vocab_size,
+            prefill: None,
             ple: PleNative::load(gguf, ple_layers[0], &s)?,
             ple_layer: ple_layers[0],
             device,
@@ -416,6 +435,12 @@ impl NativeDecoder {
         for i in self.ple_layer..self.layers.len() {
             self.run_layer(i).with_context(|| format!("layer {i}"))?;
         }
+        self.head(address(&self.residual[0]))
+    }
+
+    /// The final mixer and the LM head over one residual row
+    /// (`hc * n_embd` f32), into the logits buffer.
+    fn head(&mut self, residual: u64) -> Result<()> {
         let stream = self.stream();
         let s = self.s;
         // SAFETY: as in the layers; a null injection is the final
@@ -423,7 +448,7 @@ impl NativeDecoder {
         unsafe {
             check(
                 ffi::neuron_gr_read(
-                    address(&self.residual[0]) as *const f32,
+                    residual as *const f32,
                     self.mixer_norm.address() as *const f32,
                     self.mixer_down.address() as *const u16,
                     self.mixer_up.address() as *const u16,
@@ -452,6 +477,169 @@ impl NativeDecoder {
             )?;
         }
         Ok(())
+    }
+
+    /// Prefills `ids` at cells `pos0 ..` on the prompt kernels (#428), in
+    /// chunks of at most `chunk` tokens, from the state the engine holds
+    /// at `pos0` (zeroed, after [`Self::reset`], for a new sequence).
+    /// `ngram` holds the tokens' n-gram rows, `[len][n_embd]` f32 on this
+    /// device. The last token's logits land in the logits buffer.
+    ///
+    /// Text only: a sequence with an image (a rope delta) is refused.
+    pub fn prefill(
+        &mut self,
+        ids: &[u32],
+        pos0: usize,
+        ngram: &Tensor,
+        chunk: usize,
+    ) -> Result<()> {
+        ensure!(!ids.is_empty(), "an empty prefill");
+        ensure!(self.a.rope_delta == 0, "the native prefill takes text only");
+        ensure!(
+            pos0 + ids.len() <= self.a.max_len,
+            "cells {pos0}..{} past the {}-cell cache",
+            pos0 + ids.len(),
+            self.a.max_len
+        );
+        let rows = {
+            let (storage, layout) = ngram.storage_and_layout();
+            let Storage::Cuda(storage) = &*storage else {
+                bail!("the n-gram rows must be on the engine's device");
+            };
+            ensure!(
+                layout.is_contiguous() && ngram.elem_count() == ids.len() * self.s.n_embd,
+                "the n-gram rows are {:?}, expected {} contiguous rows of {}",
+                ngram.shape(),
+                ids.len(),
+                self.s.n_embd
+            );
+            let slice = storage.as_cuda_slice::<f32>()?;
+            address(slice) + (layout.start_offset() * 4) as u64
+        };
+        let cap = chunk.max(1);
+        if self
+            .prefill
+            .as_ref()
+            .is_none_or(|p| p.cap < cap.min(ids.len()))
+        {
+            // Free the old buffers before the new ones are taken.
+            self.prefill = None;
+            self.prefill = Some(self.prefill_buffers(cap.min(ids.len()).max(64))?);
+        }
+        let cap = self.prefill.as_ref().map_or(cap, |p| p.cap);
+        let mut start = 0;
+        while start < ids.len() {
+            let t = cap.min(ids.len() - start);
+            let row = rows + (start * self.s.n_embd * 4) as u64;
+            self.prefill_chunk(&ids[start..start + t], pos0 + start, row)
+                .with_context(|| format!("prompt chunk at cell {}", pos0 + start))?;
+            start += t;
+        }
+        Ok(())
+    }
+
+    fn prefill_buffers(&self, cap: usize) -> Result<Prefill> {
+        let ring: usize = std::env::var("NEURON_PREFILL_RING")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64);
+        let d = &self.device;
+        Ok(Prefill {
+            cap,
+            hc: ChunkHc::new(d, &self.s, cap)?,
+            gdn: PrefillGdn::new(d, &self.s, cap)?,
+            qsa: PrefillQsa::new(d, &self.s, &self.a, cap)?,
+            moe: PrefillMoe::new(
+                d,
+                &self.s,
+                &self.m,
+                cap,
+                ring,
+                self.experts.max_blob_bytes(),
+            )?,
+            r: d.alloc_zeros::<f32>(cap * self.s.hc * self.s.n_embd)?,
+            ids: d.alloc_zeros::<i32>(cap)?,
+            emb: d.alloc_zeros::<f32>(cap * self.s.n_embd)?,
+        })
+    }
+
+    fn prefill_chunk(&mut self, ids: &[u32], pos0: usize, ngram_rows: u64) -> Result<()> {
+        let stream = self.stream();
+        let (s, a, m) = (self.s, self.a, self.m);
+        let t = ids.len();
+        let mut p = self.prefill.take().context("no prompt buffers")?;
+        let ran = (|| -> Result<()> {
+            let host: Vec<i32> = ids.iter().map(|&i| i as i32).collect();
+            self.device.memcpy_htod(&host, &mut p.ids.slice_mut(..t))?;
+            let r = address(&p.r);
+            // SAFETY: the table holds `vocab` rows; `ids` holds `t` device
+            // ids, `emb` room for `t` rows and `r` for `t` residual rows.
+            unsafe {
+                check(
+                    ffi::neuron_embed_rows(
+                        self.embed.ggml_type as i32,
+                        self.embed.address() as *const c_void,
+                        if self.embed.ggml_type == super::weights::GGML_BF16 {
+                            s.n_embd * 2
+                        } else {
+                            row_bytes(self.embed.ggml_type, s.n_embd as u64)
+                        },
+                        address(&p.ids) as *const i32,
+                        t as i64,
+                        s.n_embd as i64,
+                        address(&p.emb) as *mut f32,
+                        stream,
+                    ),
+                    "embedding",
+                )?;
+                check(
+                    ffi::neuron_prefill_gr_broadcast(
+                        address(&p.emb) as *const f32,
+                        r as *mut f32,
+                        t as i64,
+                        stream,
+                    ),
+                    "embedding into the streams",
+                )?;
+            }
+            for i in 0..self.layers.len() {
+                if i == self.ple_layer {
+                    self.ple
+                        .forward_rows(ngram_rows, r, t, stream)
+                        .with_context(|| format!("PLE (layer {i})"))?;
+                }
+                let layer = &mut self.layers[i];
+                match &mut layer.mixer {
+                    Mixer::Linear(w, state) => {
+                        p.gdn.forward(&self.device, &mut p.hc, w, state, &s, r, t)
+                    }
+                    Mixer::Full(w, cache) => {
+                        p.qsa
+                            .forward(&self.device, &mut p.hc, w, cache, &s, &a, r, pos0, t)
+                    }
+                }
+                .with_context(|| format!("layer {i} mixer"))?;
+                p.hc.read(&self.device, layer.moe.hc(), &s, r, t)?;
+                let experts = self.experts.prefill_layer(i)?;
+                p.moe
+                    .forward(
+                        &self.device,
+                        &layer.moe,
+                        &experts,
+                        &s,
+                        &m,
+                        p.hc.mixed(),
+                        t,
+                        p.hc.bo(),
+                    )
+                    .with_context(|| format!("layer {i} MoE"))?;
+                p.hc.write(&self.device, &s, r, t)?;
+            }
+            let last = r + ((t - 1) * s.hc * s.n_embd * 4) as u64;
+            self.head(last)
+        })();
+        self.prefill = Some(p);
+        ran
     }
 
     /// The final mixer's output of the last step, `n_embd` f32: what the

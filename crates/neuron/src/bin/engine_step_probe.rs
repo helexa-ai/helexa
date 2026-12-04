@@ -13,6 +13,19 @@
 //! engine takes PLE's contribution from candle's own PLE block, run on the
 //! engine's residual, and candle's state is restored around that so its
 //! own forward sees each token once.
+//!
+//! The native prefill (#428), with `PROBE_PREFILL=<n>` (candle prefills
+//! `n` tokens, the engine decodes on from its state):
+//!
+//! - `PROBE_NATIVE_PREFILL=<chunk>` prefills the engine's run on the
+//!   native prompt path instead, in chunks of that size; its first
+//!   compared entry is the prefill's own next-token distribution. Chunk 1
+//!   is the engine decoding the prompt token by token: the yardstick, as a
+//!   candle prefill hands the engine candle's exact state.
+//! - `PROBE_STATE_DIFF=<chunk>` compares the sequence state (every
+//!   layer's caches) after a native prefill, and after the engine decoding
+//!   the prompt token by token, with candle's after its prefill; and runs
+//!   the serving sequence (prefill, decode, snapshot, a second request).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -155,6 +168,12 @@ fn main() -> Result<()> {
         .and_then(|v| v.parse::<usize>().ok())
     {
         model.attach_native_decoder(engine);
+        if let Some(chunk) = std::env::var("PROBE_STATE_DIFF")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            return state_diff(&mut model, &device, &tokens[..n], chunk);
+        }
         return handover(&mut model, &device, &tokens, n);
     }
     if let Some(n) = std::env::var("PROBE_TIMING")
@@ -321,6 +340,94 @@ fn time_steps(
     Ok(())
 }
 
+/// The sequence's state after a candle prefill and after a native one in
+/// `chunk`-token chunks, compared tensor by tensor: where the native
+/// prefill (#428) departs from candle's, layer by layer.
+fn state_diff(
+    model: &mut Qwen4ExpForCausalLM,
+    device: &Device,
+    prompt: &[u32],
+    chunk: usize,
+) -> Result<()> {
+    model.clear_kv_cache()?;
+    model.set_native_prefill(None);
+    model.set_native_decode(false);
+    model.forward(&Tensor::new(prompt, device)?.unsqueeze(0)?, 0)?;
+    let want = model.snapshot_kv_cache()?;
+    model.clear_kv_cache()?;
+    model.set_native_decode(true);
+    model.set_native_prefill(Some(chunk));
+    for start in (0..prompt.len()).step_by(chunk) {
+        let end = (start + chunk).min(prompt.len());
+        model.forward(
+            &Tensor::new(&prompt[start..end], device)?.unsqueeze(0)?,
+            start,
+        )?;
+    }
+    // As served: decode on from the prefill (each step's graph captured
+    // after the prefill ran), then a snapshot (the prefix cache's), then
+    // the next request.
+    for (i, &token) in prompt.iter().take(4).enumerate() {
+        model.forward(&Tensor::new(&[[token]], device)?, prompt.len() + i)?;
+    }
+    device.synchronize()?;
+    println!("decode after the native prefill: ok");
+    model.snapshot_kv_cache()?;
+    model.clear_kv_cache()?;
+    for start in (0..prompt.len()).step_by(chunk) {
+        let end = (start + chunk).min(prompt.len());
+        model.forward(
+            &Tensor::new(&prompt[start..end], device)?.unsqueeze(0)?,
+            start,
+        )?;
+    }
+    let got = model.snapshot_kv_cache()?;
+    for (i, &token) in prompt.iter().take(4).enumerate() {
+        model.forward(&Tensor::new(&[[token]], device)?, prompt.len() + i)?;
+    }
+    println!("a second request, prefill and decode: ok");
+    // The engine decoding the prompt token by token from cell 0: its own
+    // drift from candle, the yardstick for the prefill's.
+    model.clear_kv_cache()?;
+    model.set_native_prefill(None);
+    model.set_native_decode(true);
+    for (pos, &token) in prompt.iter().enumerate() {
+        model
+            .forward(&Tensor::new(&[[token]], device)?, pos)
+            .with_context(|| format!("engine decode at {pos}"))?;
+    }
+    let stepped = model.snapshot_kv_cache()?;
+    let rel = |w: &Tensor, g: &Tensor, label: &str| -> Result<f32> {
+        // The engine exports a GDN conv window with its oldest column
+        // (which the next step shifts out) zeroed: compare the rest.
+        let (w, g) = if label.ends_with("conv") && w.rank() == 3 {
+            let n = w.dim(2)?;
+            (w.narrow(2, 1, n - 1)?, g.narrow(2, 1, n - 1)?)
+        } else {
+            (w.clone(), g.clone())
+        };
+        let w = w.to_dtype(DType::F32)?.flatten_all()?;
+        let g = g.to_dtype(DType::F32)?.flatten_all()?;
+        Ok((w.sub(&g)?.sqr()?.sum_all()?.to_scalar::<f32>()?
+            / w.sqr()?.sum_all()?.to_scalar::<f32>()?.max(1e-30))
+        .sqrt())
+    };
+    println!("vs candle's prefill: native prefill | engine decode");
+    for (((label, w), (_, g)), (_, d)) in want
+        .labelled_tensors()
+        .iter()
+        .zip(got.labelled_tensors())
+        .zip(stepped.labelled_tensors())
+    {
+        println!(
+            "{label}: rel err {:.3e} | {:.3e}",
+            rel(w, &g, label)?,
+            rel(w, &d, label)?
+        );
+    }
+    Ok(())
+}
+
 /// Teacher-forced decode after a candle prefill of `n` tokens, twice: on
 /// candle alone, then on the attached engine (which takes candle's state
 /// over at its first step). Compares every step's next-token
@@ -337,13 +444,43 @@ fn handover(
             tokens.len()
         );
     }
+    // PROBE_NATIVE_PREFILL=<chunk>: the engine's run prefills on the
+    // native prompt path (#428) too, fed in chunks of that size as the
+    // harness feeds them; its first entry is then the prefill's own
+    // next-token distribution, compared like every decode step.
+    let native_prefill: Option<usize> = std::env::var("PROBE_NATIVE_PREFILL")
+        .ok()
+        .and_then(|v| v.parse().ok());
     let run = |model: &mut Qwen4ExpForCausalLM, native: bool| -> Result<Vec<Vec<f32>>> {
         model.clear_kv_cache()?;
-        model.set_native_decode(false);
-        let prompt = Tensor::new(&tokens[..n], device)?.unsqueeze(0)?;
-        model.forward(&prompt, 0)?;
-        model.set_native_decode(native);
         let mut out = Vec::new();
+        let prefill = native.then_some(native_prefill).flatten();
+        model.set_native_prefill(prefill);
+        model.set_native_decode(prefill.is_some());
+        let started = std::time::Instant::now();
+        let chunk = prefill.unwrap_or(n);
+        let mut last = None;
+        for start in (0..n).step_by(chunk) {
+            let end = (start + chunk).min(n);
+            let prompt = Tensor::new(&tokens[start..end], device)?.unsqueeze(0)?;
+            last = Some(model.forward(&prompt, start)?);
+        }
+        if native_prefill.is_some() {
+            device.synchronize()?;
+            println!(
+                "{} prefill of {n}: {:.0} ms",
+                if prefill.is_some() {
+                    "native"
+                } else {
+                    "candle"
+                },
+                started.elapsed().as_secs_f64() * 1e3
+            );
+            let last = last.context("an empty prompt")?;
+            out.push(last.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?);
+        }
+        model.set_native_decode(native);
+        model.set_native_prefill(None);
         for (pos, &token) in tokens.iter().enumerate().skip(n) {
             let ids = Tensor::new(&[[token]], device)?;
             out.push(

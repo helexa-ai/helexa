@@ -288,6 +288,12 @@ int neuron_prefill_copy(void* dst, const void* src, uint64_t bytes, void* stream
     });
 }
 
+/// R[t, c, :] = e[t, :] for every stream: a chunk's embeddings into the residual.
+int neuron_prefill_gr_broadcast(const float* e, float* R, int64_t T, void* stream) {
+    return guarded([&] { pf::gr_broadcast(e, R, T, stream); });
+}
+
 }  // extern "C"
+
 
 
