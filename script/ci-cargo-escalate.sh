@@ -56,7 +56,10 @@ is_signal_death() {
   [ "$rc" -ge 128 ] && return 0
   # cargo catches a rustc/linker signal and itself exits 101, surfacing
   # it as `process didn't exit successfully: … (signal: 11, SIGSEGV…)`.
-  grep -qiE "process didn't exit successfully.*\(signal: [0-9]+|\(signal: [0-9]+,|SIGSEGV|SIGKILL|SIGABRT|SIGBUS|SIGILL" "$log"
+  # nvcc, run from a build script, reports a crashed sub-tool (cicc,
+  # ptxas) in its own words: `'…/cicc' died due to signal 11`, and the
+  # build script then exits 101 like any compile error.
+  grep -qiE "process didn't exit successfully.*\(signal: [0-9]+|\(signal: [0-9]+,|died due to signal [0-9]+|SIGSEGV|SIGKILL|SIGABRT|SIGBUS|SIGILL" "$log"
 }
 
 is_sccache_error() {
