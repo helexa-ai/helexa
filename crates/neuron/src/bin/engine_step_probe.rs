@@ -514,6 +514,18 @@ fn handover(
     let started = std::time::Instant::now();
     let got = run(model, true)?;
     let engine_ms = started.elapsed().as_secs_f64() * 1e3;
+    // The prefill's own next-token logits, for a third reference to judge
+    // (`PROBE_DUMP_DIR`): `c<n>.f32` candle's, `e<n>.f32` the engine's.
+    if let (Some(dir), Some(w), Some(g)) = (
+        std::env::var_os("PROBE_DUMP_DIR"),
+        want.first(),
+        got.first(),
+    ) {
+        let dir = std::path::PathBuf::from(dir);
+        let bytes = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        std::fs::write(dir.join(format!("c{n}.f32")), bytes(w))?;
+        std::fs::write(dir.join(format!("e{n}.f32")), bytes(g))?;
+    }
     let (mut kl_sum, mut worst, mut agree) = (0f64, 0f64, 0usize);
     for (i, (w, g)) in want.iter().zip(&got).enumerate() {
         let (p, q) = (softmax(w), softmax(g));
