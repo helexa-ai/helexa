@@ -26,6 +26,13 @@
 //!   layer's caches) after a native prefill, and after the engine decoding
 //!   the prompt token by token, with candle's after its prefill; and runs
 //!   the serving sequence (prefill, decode, snapshot, a second request).
+//!
+//! `PROBE_IMAGE=<png or jpeg>` checks an image prompt on the native
+//! prefill (`PROBE_NATIVE_PREFILL=<chunk>`, default 2048): text, the
+//! image's placeholders, more text, then decode steps, through candle and
+//! through the engine. The same ids as plain text (no image rows, plain
+//! positions) are the yardstick for how far the two prefills differ
+//! anyway. `STEPS` sizes the engine's caches: it must cover the prompt.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -163,6 +170,10 @@ fn main() -> Result<()> {
         }
         Ok(())
     };
+    if let Some(image) = std::env::var_os("PROBE_IMAGE") {
+        model.attach_native_decoder(engine);
+        return image_parity(&mut model, &device, hf, &paths, Path::new(&image), &tokens);
+    }
     if let Some(n) = std::env::var("PROBE_PREFILL")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -527,5 +538,151 @@ fn handover(
          wall (prefill + decode) candle {candle_ms:.0} ms, engine {engine_ms:.0} ms",
         kl_sum / m as f64
     );
+    Ok(())
+}
+
+/// Candle's and the engine's distributions over `want` and `got`: mean
+/// and worst KL from candle's, and how often the top token agrees.
+fn compare(want: &[Vec<f32>], got: &[Vec<f32>]) -> (f64, f64, usize) {
+    let (mut sum, mut worst, mut agree) = (0f64, 0f64, 0usize);
+    for (w, g) in want.iter().zip(got) {
+        let (p, q) = (softmax(w), softmax(g));
+        let kl: f64 = p
+            .iter()
+            .zip(&q)
+            .filter(|(a, _)| **a > 0.0)
+            .map(|(a, b)| a * (a / b.max(1e-30)).ln())
+            .sum();
+        sum += kl;
+        worst = worst.max(kl);
+        agree += usize::from(argmax(w) == argmax(g));
+    }
+    (sum / want.len().max(1) as f64, worst, agree)
+}
+
+/// `PROBE_IMAGE`: an image prompt through candle's prefill and the
+/// native one (#428), each followed by decode steps on its own path.
+fn image_parity(
+    model: &mut Qwen4ExpForCausalLM,
+    device: &Device,
+    hf: &Path,
+    paths: &[std::path::PathBuf],
+    image: &Path,
+    tokens: &[u32],
+) -> Result<()> {
+    use base64::Engine;
+    use neuron::harness::arch::qwen3_5::vision::{VisionConfig, VisionTower};
+    use neuron::harness::arch::qwen4_exp::model::Vision;
+    use neuron::harness::preprocess::{PreprocessProfile, preprocess_data_uri};
+
+    let chunk: usize = std::env::var("PROBE_NATIVE_PREFILL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2048);
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(hf.join("config.json"))?)?;
+    let id = |key: &str| -> Result<u32> {
+        let v = raw[key]
+            .as_u64()
+            .with_context(|| format!("config.json has no {key}"))?;
+        Ok(u32::try_from(v)?)
+    };
+    let (image_id, start_id, end_id) = (
+        id("image_token_id")?,
+        id("vision_start_token_id")?,
+        id("vision_end_token_id")?,
+    );
+    let vcfg: VisionConfig = serde_json::from_value(raw["vision_config"].clone())?;
+    // SAFETY: the checkpoint is not modified while mapped.
+    let vb = unsafe { ShardedSafeTensors::var_builder(paths, DType::BF16, device)? };
+    let tower = VisionTower::load(vcfg, vb.pp("model.visual"))?;
+    model.attach_vision(Vision::new(tower, device.clone()));
+    let factor = model.vision_grid_factor().context("no vision tower")?;
+
+    let ext = image.extension().and_then(|e| e.to_str()).unwrap_or("png");
+    let mime = if ext.eq_ignore_ascii_case("png") {
+        "png"
+    } else {
+        "jpeg"
+    };
+    let uri = format!(
+        "data:image/{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(std::fs::read(image)?)
+    );
+    let (px, h, w) = preprocess_data_uri(&uri, &PreprocessProfile::qwen3_6())?;
+    let (h, w) = (h as usize, w as usize);
+    let pixels = Tensor::from_vec(px, (3, h, w), device)?;
+    let n_image = (h / factor) * (w / factor);
+
+    let (before, after, decode) = (16, 32, 16);
+    if tokens.len() < before + after + decode {
+        bail!(
+            "needs {} tokens, have {}",
+            before + after + decode,
+            tokens.len()
+        );
+    }
+    let mut prompt: Vec<u32> = tokens[..before].to_vec();
+    prompt.push(start_id);
+    prompt.extend(std::iter::repeat_n(image_id, n_image));
+    prompt.push(end_id);
+    prompt.extend(&tokens[before..before + after]);
+    let follow = &tokens[before + after..before + after + decode];
+    println!(
+        "image {w}x{h}: {n_image} image tokens, prompt {}",
+        prompt.len()
+    );
+
+    // One request: the prompt (as an image prompt, or as plain text), then
+    // the decode steps, all on candle or all on the engine.
+    let mut run = |native: bool, with_image: bool| -> Result<(Vec<Vec<f32>>, f64)> {
+        model.clear_kv_cache()?;
+        model.set_native_prefill(native.then_some(chunk));
+        model.set_native_prefill_images(native);
+        model.set_native_decode(native);
+        device.synchronize()?;
+        let started = std::time::Instant::now();
+        let last = if with_image {
+            model.prefill_with_images_chunked(&prompt, 0, &[pixels.clone()], image_id, chunk)?
+        } else {
+            let mut last = None;
+            for start in (0..prompt.len()).step_by(chunk) {
+                let end = (start + chunk).min(prompt.len());
+                let ids = Tensor::new(&prompt[start..end], device)?.unsqueeze(0)?;
+                last = Some(model.forward(&ids, start)?);
+            }
+            last.context("an empty prompt")?
+        };
+        device.synchronize()?;
+        let ms = started.elapsed().as_secs_f64() * 1e3;
+        let mut out = vec![last.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?];
+        for (k, &token) in follow.iter().enumerate() {
+            let ids = Tensor::new(&[[token]], device)?;
+            out.push(
+                model
+                    .forward(&ids, prompt.len() + k)?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1()?,
+            );
+        }
+        Ok((out, ms))
+    };
+    for with_image in [true, false] {
+        let (want, candle_ms) = run(false, with_image)?;
+        let (got, native_ms) = run(true, with_image)?;
+        let (prefill_kl, _, _) = compare(&want[..1], &got[..1]);
+        let (mean, worst, agree) = compare(&want, &got);
+        println!(
+            "{}: prefill KL {prefill_kl:.4e} (candle {candle_ms:.0} ms, native {native_ms:.0} ms); \
+             with {decode} decode steps mean KL {mean:.4e}, worst {worst:.4e}, top-1 {agree}/{}",
+            if with_image {
+                "image prompt"
+            } else {
+                "same ids as text"
+            },
+            want.len()
+        );
+    }
     Ok(())
 }

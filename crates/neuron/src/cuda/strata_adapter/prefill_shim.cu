@@ -17,6 +17,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
@@ -287,6 +288,13 @@ int neuron_prefill_copy(void* dst, const void* src, uint64_t bytes, void* stream
         if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
     });
 }
+
+/// Installs (or, with null, removes) the current device's M-RoPE table:
+/// a device int32 [cells][3] of (t, h, w). While set, every rotary
+/// kernel reads the position it is given as a cell index and rotates
+/// pair i at tab[cell * 3 + i % 3] (strata/kernels/mrope.hpp). Kernels
+/// take the pointer at launch, so a captured graph keeps the one it saw.
+void neuron_mrope_table_set(const int32_t* table) { k::mrope_table_set(table); }
 
 /// R[t, c, :] = e[t, :] for every stream: a chunk's embeddings into the residual.
 int neuron_prefill_gr_broadcast(const float* e, float* R, int64_t T, void* stream) {

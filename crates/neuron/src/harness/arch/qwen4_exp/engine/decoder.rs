@@ -124,6 +124,44 @@ pub struct NativeDecoder {
     host_step: HostStep,
     vocab: usize,
     prefill: Option<Prefill>,
+    /// An image prompt's M-RoPE positions, `[max_len][3]` (t, h, w),
+    /// allocated by the first one.
+    mrope: Option<CudaSlice<i32>>,
+}
+
+/// What an image prompt adds to [`NativeDecoder::prefill_with_images`].
+pub struct PromptImages<'a> {
+    /// Every prompt token's place on the M-RoPE axes, (t, h, w).
+    pub axes: &'a [[i32; 3]],
+    /// The tower's rows for the prompt's image tokens, in order:
+    /// `[n][n_embd]` f32, contiguous, on the engine's device.
+    pub embeds: &'a Tensor,
+    /// The placeholder the rows replace.
+    pub token_id: u32,
+}
+
+/// Strata's M-RoPE table, installed for this device while alive. Every
+/// rotary kernel launched meanwhile reads its position as a cell index
+/// into the table; kernels take the pointer at launch, so dropping the
+/// guard (on every path) leaves later launches, and the decode graph
+/// captured after the prompt, on plain positions.
+struct MropeInstalled;
+
+impl MropeInstalled {
+    fn install(table: &CudaSlice<i32>) -> Self {
+        // SAFETY: the table outlives every launch that reads it: it is
+        // the decoder's, and only replaced by a later image prompt,
+        // whose copy is ordered after these launches on the stream.
+        unsafe { ffi::neuron_mrope_table_set(address(table) as *const i32) };
+        Self
+    }
+}
+
+impl Drop for MropeInstalled {
+    fn drop(&mut self) {
+        // SAFETY: null is the documented "no table".
+        unsafe { ffi::neuron_mrope_table_set(std::ptr::null()) };
+    }
 }
 
 fn row_bytes(ggml_type: u32, n: u64) -> usize {
@@ -234,6 +272,7 @@ impl NativeDecoder {
             host_step: HostStep(host),
             vocab: cfg.vocab_size,
             prefill: None,
+            mrope: None,
             ple: PleNative::load(gguf, ple_layers[0], &s)?,
             ple_layer: ple_layers[0],
             device,
@@ -485,13 +524,73 @@ impl NativeDecoder {
     /// `ngram` holds the tokens' n-gram rows, `[len][n_embd]` f32 on this
     /// device. The last token's logits land in the logits buffer.
     ///
-    /// Text only: a sequence with an image (a rope delta) is refused.
+    /// Text only: a sequence with an image (a rope delta) is refused;
+    /// an image prompt goes through [`Self::prefill_with_images`].
     pub fn prefill(
         &mut self,
         ids: &[u32],
         pos0: usize,
         ngram: &Tensor,
         chunk: usize,
+    ) -> Result<()> {
+        self.prefill_inner(ids, pos0, ngram, chunk, None)
+    }
+
+    /// [`Self::prefill`] for a prompt with images, from cell 0 of a reset
+    /// engine (#428): the tower's rows replace the image tokens'
+    /// embeddings, and every rotary in the prompt (queries, keys, the
+    /// indexer's queries and its pooled blocks) turns at the tokens'
+    /// M-RoPE positions, through Strata's table. The decode that follows
+    /// takes the text axis' shift with [`Self::set_rope_delta`].
+    pub fn prefill_with_images(
+        &mut self,
+        ids: &[u32],
+        ngram: &Tensor,
+        chunk: usize,
+        images: &PromptImages<'_>,
+    ) -> Result<()> {
+        ensure!(
+            images.axes.len() == ids.len(),
+            "{} M-RoPE positions for {} tokens",
+            images.axes.len(),
+            ids.len()
+        );
+        let n_image = ids.iter().filter(|&&t| t == images.token_id).count();
+        ensure!(
+            images.embeds.dims() == [n_image, self.s.n_embd]
+                && images.embeds.dtype() == candle_core::DType::F32
+                && images.embeds.is_contiguous(),
+            "image rows are {:?} {:?}, expected {n_image} contiguous f32 rows of {}",
+            images.embeds.shape(),
+            images.embeds.dtype(),
+            self.s.n_embd
+        );
+        ensure!(
+            ids.len() <= self.a.max_len,
+            "{} tokens past the {}-cell cache",
+            ids.len(),
+            self.a.max_len
+        );
+        let table = match &mut self.mrope {
+            Some(t) => t,
+            None => self
+                .mrope
+                .insert(self.device.alloc_zeros(self.a.max_len * 3)?),
+        };
+        let flat: Vec<i32> = images.axes.iter().flatten().copied().collect();
+        self.device
+            .memcpy_htod(&flat, &mut table.slice_mut(..flat.len()))?;
+        let _installed = MropeInstalled::install(table);
+        self.prefill_inner(ids, 0, ngram, chunk, Some(images))
+    }
+
+    fn prefill_inner(
+        &mut self,
+        ids: &[u32],
+        pos0: usize,
+        ngram: &Tensor,
+        chunk: usize,
+        images: Option<&PromptImages<'_>>,
     ) -> Result<()> {
         ensure!(!ids.is_empty(), "an empty prefill");
         ensure!(self.a.rope_delta == 0, "the native prefill takes text only");
@@ -527,12 +626,24 @@ impl NativeDecoder {
             self.prefill = Some(self.prefill_buffers(cap.min(ids.len()).max(64))?);
         }
         let cap = self.prefill.as_ref().map_or(cap, |p| p.cap);
-        let mut start = 0;
+        let images = match images {
+            Some(i) => Some((i, image_address(i.embeds)?)),
+            None => None,
+        };
+        let (mut start, mut image_row) = (0, 0);
         while start < ids.len() {
             let t = cap.min(ids.len() - start);
             let row = rows + (start * self.s.n_embd * 4) as u64;
-            self.prefill_chunk(&ids[start..start + t], pos0 + start, row)
+            let chunk_ids = &ids[start..start + t];
+            let splice = images.map(|(i, at)| ImageRows {
+                token_id: i.token_id,
+                at: at + (image_row * self.s.n_embd * 4) as u64,
+            });
+            self.prefill_chunk(chunk_ids, pos0 + start, row, splice)
                 .with_context(|| format!("prompt chunk at cell {}", pos0 + start))?;
+            if let Some(s) = splice {
+                image_row += chunk_ids.iter().filter(|&&t| t == s.token_id).count();
+            }
             start += t;
         }
         Ok(())
@@ -563,7 +674,13 @@ impl NativeDecoder {
         })
     }
 
-    fn prefill_chunk(&mut self, ids: &[u32], pos0: usize, ngram_rows: u64) -> Result<()> {
+    fn prefill_chunk(
+        &mut self,
+        ids: &[u32],
+        pos0: usize,
+        ngram_rows: u64,
+        images: Option<ImageRows>,
+    ) -> Result<()> {
         let stream = self.stream();
         let (s, a, m) = (self.s, self.a, self.m);
         let t = ids.len();
@@ -574,6 +691,9 @@ impl NativeDecoder {
             let r = address(&p.r);
             // SAFETY: the table holds `vocab` rows; `ids` holds `t` device
             // ids, `emb` room for `t` rows and `r` for `t` residual rows.
+            // The image rows hold one row per image token of the prompt
+            // (checked in `prefill_with_images`), and `img.at` is this
+            // chunk's first, so each run's copy stays inside both.
             unsafe {
                 check(
                     ffi::neuron_embed_rows(
@@ -592,6 +712,30 @@ impl NativeDecoder {
                     ),
                     "embedding",
                 )?;
+                // The tower's rows over the image tokens' embeddings, a
+                // run of placeholders at a time.
+                if let Some(img) = images {
+                    let row = (s.n_embd * 4) as u64;
+                    let (mut i, mut next) = (0, img.at);
+                    while i < t {
+                        if ids[i] != img.token_id {
+                            i += 1;
+                            continue;
+                        }
+                        let run = ids[i..].iter().take_while(|&&x| x == img.token_id).count();
+                        check(
+                            ffi::neuron_prefill_copy(
+                                (address(&p.emb) + i as u64 * row) as *mut c_void,
+                                next as *const c_void,
+                                run as u64 * row,
+                                stream,
+                            ),
+                            "image rows",
+                        )?;
+                        next += run as u64 * row;
+                        i += run;
+                    }
+                }
                 check(
                     ffi::neuron_prefill_gr_broadcast(
                         address(&p.emb) as *const f32,
@@ -831,6 +975,23 @@ impl NativeDecoder {
         }
         Ok(())
     }
+}
+
+/// A chunk's image rows: where its first image token's row is.
+#[derive(Clone, Copy)]
+struct ImageRows {
+    token_id: u32,
+    at: u64,
+}
+
+/// The device address of a contiguous f32 tensor's first value.
+fn image_address(t: &Tensor) -> Result<u64> {
+    let (storage, layout) = t.storage_and_layout();
+    let Storage::Cuda(storage) = &*storage else {
+        bail!("the image rows must be on the engine's device");
+    };
+    let slice = storage.as_cuda_slice::<f32>()?;
+    Ok(address(slice) + (layout.start_offset() * 4) as u64)
 }
 
 /// Copies a contiguous tensor's values into the front of `dst` (the

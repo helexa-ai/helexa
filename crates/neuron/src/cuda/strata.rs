@@ -711,6 +711,7 @@ unsafe extern "C" {
         bytes: u64,
         stream: *mut c_void,
     ) -> i32;
+    pub fn neuron_mrope_table_set(table: *const i32);
     pub fn neuron_prefill_gr_broadcast(
         e: *const f32,
         r: *mut f32,

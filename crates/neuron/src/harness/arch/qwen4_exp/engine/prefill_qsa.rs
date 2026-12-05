@@ -15,8 +15,11 @@
 //!   best blocks beyond it) from the blocks completed so far, and the
 //!   chunk attends on the tensor cores, one block per (query, KV head).
 //!
-//! Rotary is at plain positions; a chunk carrying an image's M-RoPE
-//! positions is not handled here.
+//! Rotary takes each cell's index as its position, which Strata's
+//! kernels read through the M-RoPE table when one is installed: an image
+//! prompt installs it around its chunks (`prefill_with_images`), so the
+//! same launches rotate at the tokens' (t, h, w). A rope delta is the
+//! decode's convention for text after an image and never reaches here.
 
 use std::ffi::c_void;
 

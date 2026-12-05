@@ -176,6 +176,9 @@ struct NativeDecode {
     /// prompts to candle. `NEURON_NATIVE_PREFILL=1` turns it on, chunked
     /// by `NEURON_PREFILL_CHUNK_TOKENS` (2048).
     prefill_chunk: Option<usize>,
+    /// Image prompts on the native prefill too (#428):
+    /// `NEURON_NATIVE_PREFILL_IMAGES=1`, with the native prefill on.
+    images: bool,
     /// Cells the engine holds while active.
     len: usize,
 }
@@ -448,8 +451,18 @@ impl Qwen4ExpForCausalLM {
             active: false,
             enabled: true,
             prefill_chunk,
+            images: std::env::var("NEURON_NATIVE_PREFILL_IMAGES").as_deref() == Ok("1"),
             len: 0,
         });
+    }
+
+    /// Turns image prompts on the native prefill (#428) on or off; they
+    /// also need the native prefill itself on.
+    #[cfg(feature = "strata-kernels")]
+    pub fn set_native_prefill_images(&mut self, on: bool) {
+        if let Some(native) = &mut self.native {
+            native.images = on;
+        }
     }
 
     /// Switches the attached engine on or off (probes run candle's own
@@ -597,6 +610,73 @@ impl Qwen4ExpForCausalLM {
         let logits = dec.logits()?;
         let vocab = logits.len();
         Ok(Tensor::from_vec(logits, (1, 1, vocab), &self.device)?)
+    }
+
+    /// A prompt with images on the native prefill (#428), from cell 0:
+    /// `None` when the engine is not attached or not taking image prompts
+    /// (candle prefills it then). `axes` are every token's (t, h, w) from
+    /// `get_rope_index`, `delta` the text axis' shift after the last
+    /// image, and `full_pos` the same positions as candle records them.
+    #[cfg(feature = "strata-kernels")]
+    fn native_image_prefill(
+        &mut self,
+        tokens: &[u32],
+        image_embeds: &Tensor,
+        image_token_id: u32,
+        axes: [&[i64]; 3],
+        delta: i64,
+        full_pos: &Tensor,
+    ) -> Result<Option<Tensor>> {
+        let Some(mut native) = self.native.take() else {
+            return Ok(None);
+        };
+        let out = (|| -> Result<Option<Tensor>> {
+            let Some(chunk) = native.prefill_chunk else {
+                return Ok(None);
+            };
+            if !native.enabled || !native.images || tokens.len() > native.decoder.max_len() {
+                return Ok(None);
+            }
+            let cell = |v: i64| i32::try_from(v).context("an M-RoPE position past i32");
+            let rows = (0..tokens.len())
+                .map(|i| Ok([cell(axes[0][i])?, cell(axes[1][i])?, cell(axes[2][i])?]))
+                .collect::<Result<Vec<[i32; 3]>>>()?;
+            let ids: Vec<i64> = tokens.iter().map(|&t| i64::from(t)).collect();
+            let ngram = self
+                .ngram
+                .as_mut()
+                .context("the native engine needs a PLE layer")?
+                .forward(&[ids], &self.device, DType::F32)?
+                .squeeze(0)?
+                .contiguous()?;
+            let embeds = image_embeds.to_dtype(DType::F32)?.contiguous()?;
+            let dec = &mut native.decoder;
+            dec.reset()?;
+            native.active = true;
+            let images = super::engine::decoder::PromptImages {
+                axes: &rows,
+                embeds: &embeds,
+                token_id: image_token_id,
+            };
+            if let Err(e) = dec.prefill_with_images(tokens, &ngram, chunk, &images) {
+                // Part-written: the sequence must start again.
+                native.active = false;
+                return Err(e);
+            }
+            // The decode carries on at the text axis' shifted positions,
+            // and candle keeps the record it would have after its own
+            // image prefill: a hand-back extends it, and a snapshot of
+            // the sequence is refused, as for any image prompt.
+            dec.set_rope_delta(delta)?;
+            native.len = tokens.len();
+            self.rope_delta = delta;
+            self.mrope = Some(full_pos.to_dtype(DType::U32)?);
+            let logits = dec.logits()?;
+            let vocab = logits.len();
+            Ok(Some(Tensor::from_vec(logits, (1, 1, vocab), &self.device)?))
+        })();
+        self.native = Some(native);
+        out
     }
 
     /// The engine's state at `len` cells, as a candle snapshot.
@@ -850,6 +930,20 @@ impl Qwen4ExpForCausalLM {
             .collect::<Result<Vec<_>>>()?;
         let (text, height, width, delta) = rope::get_rope_index(tokens, image_token_id, &grids)?;
         let full_pos = rope::mrope_position_tensor(&text, &height, &width, &self.device)?;
+
+        #[cfg(feature = "strata-kernels")]
+        if base_offset == 0
+            && let Some(logits) = self.native_image_prefill(
+                tokens,
+                &image_embeds,
+                image_token_id,
+                [&text, &height, &width],
+                delta,
+                &full_pos,
+            )?
+        {
+            return Ok(logits);
+        }
 
         let chunk_size = chunk_size.max(1);
         let mut logits = None;
