@@ -26,6 +26,7 @@ use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr, result as 
 
 use super::gdn::GdnShapes;
 use super::moe::{MoeShapes, MoeWeights};
+use super::peer_rows::peer_rows;
 use crate::cuda::strata as ffi;
 use crate::harness::arch::qwen4_exp::native_experts::PrefillLayer;
 
@@ -298,6 +299,8 @@ pub struct PrefillMoe {
     h16: CudaSlice<u16>,
     shared: CudaSlice<f32>,
     sg: CudaSlice<f32>,
+    /// Per peer output row, its owner then its routed pair (`2 * T * k`).
+    peer_rows: CudaSlice<i32>,
     ring: Ring,
     max_batch: usize,
 }
@@ -347,6 +350,7 @@ impl PrefillMoe {
                 h16: device.alloc::<u16>(cap * m.n_ff)?,
                 shared: device.alloc::<f32>(cap * n)?,
                 sg: device.alloc::<f32>(cap)?,
+                peer_rows: device.alloc::<i32>(2 * rows)?,
                 ring: Ring::new(device, ring_slots, max_blob)?,
                 max_batch,
             })
@@ -475,6 +479,39 @@ impl PrefillMoe {
                 .context("the router chose an expert out of range")? = true;
         }
 
+        // ---- the peer card's experts: computed there, from the chunk's
+        // rows, while this card runs the rest.
+        let peer = experts
+            .peer
+            .as_ref()
+            .filter(|p| rows <= p.max_entries && routed.iter().zip(&p.held).any(|(r, h)| *r && *h));
+        let mut theirs = vec![false; m.experts];
+        if let Some(p) = peer {
+            for (e, mine) in theirs.iter_mut().enumerate() {
+                *mine = routed[e] && p.held[e];
+            }
+            let table = peer_rows(&ids, k, &theirs)?;
+            device.memcpy_htod(&table, &mut self.peer_rows.slice_mut(..2 * rows))?;
+            // SAFETY: `x` holds `t` rows, `ids` and `w` `t * k` entries on
+            // this device, ready on `stream`; `rows <= max_entries`.
+            let status = unsafe {
+                ffi::neuron_peer_launch(
+                    p.handle,
+                    experts.layer as i32,
+                    x as *const f32,
+                    address(&self.ids) as *const u32,
+                    address(&self.w) as *const f32,
+                    t as i32,
+                    k as i32,
+                    stream,
+                )
+            };
+            ensure!(
+                status == 0,
+                "peer expert launch failed with status {status}"
+            );
+        }
+
         // ---- the shared expert, queued before the routed experts so it
         // runs while the first copies land.
         self.shared_expert(device, w, s, m, x, t, stream)?;
@@ -486,10 +523,18 @@ impl PrefillMoe {
         let mut blobs: Vec<*const u8> = Vec::with_capacity(self.max_batch);
         let mut e = 0;
         while e < m.experts {
+            // A batch runs every expert of its range that has rows: the
+            // peer's are left out by ending the range before them.
+            while e < m.experts && theirs[e] {
+                e += 1;
+            }
+            if e == m.experts {
+                break;
+            }
             blobs.clear();
             let e0 = e;
             let mut filled = Vec::new();
-            while e < m.experts && e - e0 < self.max_batch {
+            while e < m.experts && e - e0 < self.max_batch && !theirs[e] {
                 if !routed[e] {
                     // Never read (the expert has no rows), but the
                     // kernels' staged loads check every pointer of the
@@ -542,6 +587,27 @@ impl PrefillMoe {
             for slot in filled {
                 Ring::record(self.ring.used[slot], main)?;
             }
+        }
+
+        if let Some(p) = peer {
+            let (owner, entry) = (
+                address(&self.peer_rows),
+                address(&self.peer_rows) + (rows * 4) as u64,
+            );
+            // SAFETY: `peer_rows` holds the `rows` owners then the `rows`
+            // pairs, `slot` the `rows` pairs' rows of `dm`; on `stream`.
+            let status = unsafe {
+                ffi::neuron_peer_join_slots(
+                    p.handle,
+                    owner as *const i32,
+                    entry as *const i32,
+                    address(&self.slot) as *const i32,
+                    address(&self.dm) as *mut f32,
+                    rows as i32,
+                    stream,
+                )
+            };
+            ensure!(status == 0, "peer expert join failed with status {status}");
         }
 
         // SAFETY: as above.

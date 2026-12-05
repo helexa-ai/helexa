@@ -116,6 +116,21 @@ unsafe extern "C" {
         k: i32,
         stream: *mut c_void,
     ) -> i32;
+    /// `neuron_peer_join` for a prompt chunk's grouped rows. Per peer
+    /// output row r (`t * k + rank`, as `neuron_peer_launch` lays them
+    /// out), `owner[r]` says whether the peer computed it and `entry[r]`
+    /// which routed pair it is; that pair's row of `dst` is `slot[pair]`.
+    pub fn neuron_peer_join_slots(
+        handle: *mut c_void,
+        owner: *const i32,
+        entry: *const i32,
+        slot: *const i32,
+        dst: *mut f32,
+        entries: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    /// Routed outputs per call the peer has room for.
+    pub fn neuron_peer_max_entries(handle: *mut c_void) -> i32;
     pub fn neuron_peer_held(handle: *mut c_void) -> i64;
     pub fn neuron_peer_bytes(handle: *mut c_void) -> usize;
     pub fn neuron_peer_close(handle: *mut c_void);

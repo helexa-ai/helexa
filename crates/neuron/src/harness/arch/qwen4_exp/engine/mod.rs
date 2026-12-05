@@ -6,6 +6,7 @@
 //! everything else, the prompt path, and the parity oracle every layer
 //! here is checked against.
 
+pub mod peer_rows;
 pub mod weights;
 
 #[cfg(feature = "strata-kernels")]

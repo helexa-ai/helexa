@@ -466,6 +466,36 @@ int neuron_peer_join(void* handle, const int32_t* owner, float* parts, int rows,
     return (int) cudaGetLastError();
 }
 
+// Copies the peer's row r (from host memory) to row `slot[entry[r]]` of
+// `dst` where `owner[r]` marks it the peer's.
+__global__ void peer_rows_slot_kernel(float* dst, const float* src, const int32_t* owner, const int32_t* entry,
+                                      const int32_t* slot, int n) {
+    const int row = blockIdx.x;
+    if (owner[row] != kOwnOther) return;
+    const size_t from = (size_t) row * n, to = (size_t) slot[entry[row]] * n;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[to + i] = src[from + i];
+}
+
+/// `neuron_peer_join` for a prompt chunk, whose expert rows are grouped.
+/// The peer's output rows are in `neuron_peer_launch`'s order: token t's
+/// at `t * k + r`, r the expert's rank among the token's ids. `owner[r]`
+/// and `entry[r]` give, per such row, whether the peer computed it and
+/// which routed pair (`t * k + j`) it is; `slot` maps a pair to its row
+/// of `dst`. Waits on `stream` for the peer first.
+int neuron_peer_join_slots(void* handle, const int32_t* owner, const int32_t* entry, const int32_t* slot, float* dst,
+                           int entries, void* stream) {
+    auto* p = static_cast<PeerTier*>(handle);
+    if (entries <= 0 || entries > p->max_entries) return -1;
+    auto s0 = static_cast<cudaStream_t>(stream);
+    cudaError_t e = cudaStreamWaitEvent(s0, p->from_peer, 0);
+    if (e != cudaSuccess) return (int) e;
+    peer_rows_slot_kernel<<<entries, 256, 0, s0>>>(dst, p->h_out, owner, entry, slot, (int) p->n_embd);
+    return (int) cudaGetLastError();
+}
+
+/// Routed outputs per call the peer has room for.
+int neuron_peer_max_entries(void* handle) { return static_cast<PeerTier*>(handle)->max_entries; }
+
 int64_t neuron_peer_held(void* handle) { return static_cast<PeerTier*>(handle)->held; }
 
 size_t neuron_peer_bytes(void* handle) { return static_cast<PeerTier*>(handle)->bytes; }

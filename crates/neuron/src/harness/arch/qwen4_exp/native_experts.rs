@@ -100,6 +100,8 @@ impl Drop for ExpertSlot {
 /// fused kernels' geometry, the VRAM copies the tier holds (kept alive
 /// while this lives), and the pinned host store the rest stream from.
 pub struct PrefillLayer {
+    /// The layer's index among the expert layers.
+    pub layer: usize,
     pub gu_type: i32,
     pub d_type: i32,
     /// Bytes of one gate (or up) row, and of one down row.
@@ -113,7 +115,20 @@ pub struct PrefillLayer {
     pub resident: Vec<Option<u64>>,
     /// Expert e's blob in the pinned host store, at `host + e * blob_bytes`.
     pub host: *const u8,
+    /// The second card's experts of this layer, which it computes itself.
+    pub peer: Option<PeerShare>,
     _held: Vec<Arc<ExpertSlot>>,
+}
+
+/// A layer's experts on the peer card, as the native prefill hands them
+/// over: their rows are computed there, never copied to the primary.
+pub struct PeerShare {
+    /// The `neuron_peer_*` handle.
+    pub handle: *mut c_void,
+    /// Expert e of the layer is the peer's.
+    pub held: Vec<bool>,
+    /// Routed outputs per launch the peer has room for.
+    pub max_entries: usize,
 }
 
 /// Every expert, in page-locked host memory the device reads directly:
@@ -289,6 +304,18 @@ const NO_SKIP: u64 = u64::MAX;
 /// Routed outputs per layer call the peer has room for: the largest
 /// device-routed batch at up to this many experts per token.
 const PEER_MAX_K: usize = 16;
+
+/// `NEURON_PEER_PREFILL_ENTRIES`: routed outputs per layer the peer takes
+/// from a prompt chunk (default 16384: 1638 tokens at 10 experts each,
+/// about 0.3 GB of the peer's tier in buffers). A larger chunk streams
+/// the peer's experts to the primary instead; 0 streams them always,
+/// leaving the peer to decode.
+fn peer_prefill_entries() -> usize {
+    std::env::var("NEURON_PEER_PREFILL_ENTRIES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16384)
+}
 
 /// A second card's expert tier (`NEURON_EXPERT_PEER_DEVICE`), after
 /// Strata's `peer_experts`.
@@ -847,7 +874,7 @@ impl GgufExpertSource {
         let started = std::time::Instant::now();
         let layers = self.layers.len();
         let experts = routing.experts;
-        let max_entries = TIER_ADMIT_MAX_ROWS * PEER_MAX_K;
+        let max_entries = (TIER_ADMIT_MAX_ROWS * PEER_MAX_K).max(peer_prefill_entries());
         let gu: Vec<i32> = self.layers.iter().map(|l| l.gu_type).collect();
         let dn: Vec<i32> = self.layers.iter().map(|l| l.d_type).collect();
         let blob: Vec<u64> = self.layers.iter().map(|l| l.blob_bytes as u64).collect();
@@ -969,6 +996,7 @@ impl GgufExpertSource {
             })
             .collect();
         Ok(PrefillLayer {
+            layer,
             gu_type: l.gu_type,
             d_type: l.d_type,
             gu_row: l.gate.bytes / self.n_ff,
@@ -978,6 +1006,16 @@ impl GgufExpertSource {
             blob_bytes: l.blob_bytes,
             resident,
             host: routing.store.layers[layer].0.cast_const(),
+            peer: self
+                .peer
+                .as_ref()
+                .filter(|_| peer_prefill_entries() > 0)
+                .map(|p| PeerShare {
+                    handle: p.handle,
+                    held: (0..routing.experts).map(|e| p.holds(layer, e)).collect(),
+                    // SAFETY: a live handle.
+                    max_entries: unsafe { ffi::neuron_peer_max_entries(p.handle) }.max(0) as usize,
+                }),
             _held: held,
         })
     }
