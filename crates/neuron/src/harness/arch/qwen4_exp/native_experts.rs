@@ -127,8 +127,6 @@ pub struct PeerShare {
     pub handle: *mut c_void,
     /// Expert e of the layer is the peer's.
     pub held: Vec<bool>,
-    /// Routed outputs per launch the peer has room for.
-    pub max_entries: usize,
 }
 
 /// Every expert, in page-locked host memory the device reads directly:
@@ -305,16 +303,11 @@ const NO_SKIP: u64 = u64::MAX;
 /// device-routed batch at up to this many experts per token.
 const PEER_MAX_K: usize = 16;
 
-/// `NEURON_PEER_PREFILL_ENTRIES`: routed outputs per layer the peer takes
-/// from a prompt chunk (default 16384: 1638 tokens at 10 experts each,
-/// about 0.3 GB of the peer's tier in buffers). A larger chunk streams
-/// the peer's experts to the primary instead; 0 streams them always,
-/// leaving the peer to decode.
-fn peer_prefill_entries() -> usize {
-    std::env::var("NEURON_PEER_PREFILL_ENTRIES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(16384)
+/// `NEURON_PEER_PREFILL=0`: the peer card's experts are streamed to the
+/// primary in a prompt chunk, as the prompt path did before the peer
+/// computed them; it still decodes them.
+fn peer_prefill_enabled() -> bool {
+    std::env::var("NEURON_PEER_PREFILL").as_deref() != Ok("0")
 }
 
 /// A second card's expert tier (`NEURON_EXPERT_PEER_DEVICE`), after
@@ -874,7 +867,7 @@ impl GgufExpertSource {
         let started = std::time::Instant::now();
         let layers = self.layers.len();
         let experts = routing.experts;
-        let max_entries = (TIER_ADMIT_MAX_ROWS * PEER_MAX_K).max(peer_prefill_entries());
+        let max_entries = TIER_ADMIT_MAX_ROWS * PEER_MAX_K;
         let gu: Vec<i32> = self.layers.iter().map(|l| l.gu_type).collect();
         let dn: Vec<i32> = self.layers.iter().map(|l| l.d_type).collect();
         let blob: Vec<u64> = self.layers.iter().map(|l| l.blob_bytes as u64).collect();
@@ -1009,12 +1002,10 @@ impl GgufExpertSource {
             peer: self
                 .peer
                 .as_ref()
-                .filter(|_| peer_prefill_entries() > 0)
+                .filter(|_| peer_prefill_enabled())
                 .map(|p| PeerShare {
                     handle: p.handle,
                     held: (0..routing.experts).map(|e| p.holds(layer, e)).collect(),
-                    // SAFETY: a live handle.
-                    max_entries: unsafe { ffi::neuron_peer_max_entries(p.handle) }.max(0) as usize,
                 }),
             _held: held,
         })

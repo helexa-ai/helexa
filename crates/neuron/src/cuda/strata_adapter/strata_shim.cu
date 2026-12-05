@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -287,6 +288,7 @@ struct PeerLayer {
     int gu_type = 0, d_type = 0;
     unsigned long long blob_bytes = 0;
     void* slab = nullptr;
+    std::vector<unsigned long long> row;  // host copy of the table row
 };
 
 struct PeerTier {
@@ -351,7 +353,7 @@ void* neuron_peer_open(int device, int layers, int experts, int max_entries, int
     p->n_embd = n_embd;
     p->n_ff = n_ff;
     p->layer.resize((size_t) layers);
-    for (int l = 0; l < layers; ++l) p->layer[l] = PeerLayer{gu_types[l], d_types[l], blob_bytes[l], nullptr};
+    for (int l = 0; l < layers; ++l) p->layer[l] = PeerLayer{gu_types[l], d_types[l], blob_bytes[l], nullptr, {}};
     const int rows = max_entries;  // at most one row per entry
     bool ok = true;
     {
@@ -419,6 +421,7 @@ int neuron_peer_load_layer(void* handle, int layer, const int32_t* ids, int n, c
     }
     e = cudaMemcpy(p->table + (size_t) layer * p->experts, row.data(), row.size() * 8, cudaMemcpyHostToDevice);
     if (e != cudaSuccess) return (int) e;
+    L.row = std::move(row);
     p->held += n;
     p->bytes += (size_t) n * L.blob_bytes;
     return 0;
@@ -466,35 +469,18 @@ int neuron_peer_join(void* handle, const int32_t* owner, float* parts, int rows,
     return (int) cudaGetLastError();
 }
 
-// Copies the peer's row r (from host memory) to row `slot[entry[r]]` of
-// `dst` where `owner[r]` marks it the peer's.
-__global__ void peer_rows_slot_kernel(float* dst, const float* src, const int32_t* owner, const int32_t* entry,
-                                      const int32_t* slot, int n) {
-    const int row = blockIdx.x;
-    if (owner[row] != kOwnOther) return;
-    const size_t from = (size_t) row * n, to = (size_t) slot[entry[row]] * n;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[to + i] = src[from + i];
-}
+/// The peer's CUDA ordinal.
+int neuron_peer_device(void* handle) { return static_cast<PeerTier*>(handle)->device; }
 
-/// `neuron_peer_join` for a prompt chunk, whose expert rows are grouped.
-/// The peer's output rows are in `neuron_peer_launch`'s order: token t's
-/// at `t * k + r`, r the expert's rank among the token's ids. `owner[r]`
-/// and `entry[r]` give, per such row, whether the peer computed it and
-/// which routed pair (`t * k + j`) it is; `slot` maps a pair to its row
-/// of `dst`. Waits on `stream` for the peer first.
-int neuron_peer_join_slots(void* handle, const int32_t* owner, const int32_t* entry, const int32_t* slot, float* dst,
-                           int entries, void* stream) {
+/// Layer `layer`'s table row: per expert its blob's address on the peer,
+/// 0 where the peer does not hold it. `on_device` picks the peer's copy,
+/// else the host's. Null for a layer out of range or never loaded.
+const unsigned long long* neuron_peer_layer_row(void* handle, int layer, int on_device) {
     auto* p = static_cast<PeerTier*>(handle);
-    if (entries <= 0 || entries > p->max_entries) return -1;
-    auto s0 = static_cast<cudaStream_t>(stream);
-    cudaError_t e = cudaStreamWaitEvent(s0, p->from_peer, 0);
-    if (e != cudaSuccess) return (int) e;
-    peer_rows_slot_kernel<<<entries, 256, 0, s0>>>(dst, p->h_out, owner, entry, slot, (int) p->n_embd);
-    return (int) cudaGetLastError();
+    if (layer < 0 || layer >= p->layers) return nullptr;
+    if (on_device) return p->table + (size_t) layer * p->experts;
+    return p->layer[layer].row.empty() ? nullptr : p->layer[layer].row.data();
 }
-
-/// Routed outputs per call the peer has room for.
-int neuron_peer_max_entries(void* handle) { return static_cast<PeerTier*>(handle)->max_entries; }
 
 int64_t neuron_peer_held(void* handle) { return static_cast<PeerTier*>(handle)->held; }
 

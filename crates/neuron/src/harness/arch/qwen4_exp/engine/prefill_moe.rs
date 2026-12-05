@@ -11,6 +11,12 @@
 //!   tier slot, or a slot of a ring the experts the tier does not hold
 //!   are copied into from the pinned host store, on a copy stream, a
 //!   batch ahead of the launches that read them.
+//! - With a peer card (`NEURON_EXPERT_PEER_DEVICE`), the routed experts it
+//!   holds are computed there, on the same fused kernels: the chunk's rows
+//!   go to it through pinned host memory, and one weighted sum per token
+//!   comes back to be added after the combine (after Strata's second-GPU
+//!   prompt path). This card zeroes those pairs' rows and never copies
+//!   their experts.
 //! - The shared expert's Q8_0 projections are dequantized to FP16 once
 //!   per chunk and multiplied on the FP16 tensor cores.
 //!
@@ -26,7 +32,6 @@ use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr, result as 
 
 use super::gdn::GdnShapes;
 use super::moe::{MoeShapes, MoeWeights};
-use super::peer_rows::peer_rows;
 use crate::cuda::strata as ffi;
 use crate::harness::arch::qwen4_exp::native_experts::PrefillLayer;
 
@@ -299,8 +304,10 @@ pub struct PrefillMoe {
     h16: CudaSlice<u16>,
     shared: CudaSlice<f32>,
     sg: CudaSlice<f32>,
-    /// Per peer output row, its owner then its routed pair (`2 * T * k`).
-    peer_rows: CudaSlice<i32>,
+    /// Per expert, whether the peer computes it in this chunk.
+    theirs: CudaSlice<u8>,
+    /// The peer card's share of the experts, opened at its first chunk.
+    peer: Option<PeerPrefill>,
     ring: Ring,
     max_batch: usize,
 }
@@ -350,7 +357,8 @@ impl PrefillMoe {
                 h16: device.alloc::<u16>(cap * m.n_ff)?,
                 shared: device.alloc::<f32>(cap * n)?,
                 sg: device.alloc::<f32>(cap)?,
-                peer_rows: device.alloc::<i32>(2 * rows)?,
+                theirs: device.alloc::<u8>(m.experts)?,
+                peer: None,
                 ring: Ring::new(device, ring_slots, max_blob)?,
                 max_batch,
             })
@@ -481,35 +489,51 @@ impl PrefillMoe {
 
         // ---- the peer card's experts: computed there, from the chunk's
         // rows, while this card runs the rest.
-        let peer = experts
-            .peer
-            .as_ref()
-            .filter(|p| rows <= p.max_entries && routed.iter().zip(&p.held).any(|(r, h)| *r && *h));
         let mut theirs = vec![false; m.experts];
-        if let Some(p) = peer {
-            for (e, mine) in theirs.iter_mut().enumerate() {
-                *mine = routed[e] && p.held[e];
+        let peer = match &experts.peer {
+            Some(p) => {
+                for (e, mine) in theirs.iter_mut().enumerate() {
+                    *mine = routed[e] && p.held[e];
+                }
+                if theirs.iter().any(|&b| b) {
+                    if self.peer.is_none() {
+                        self.peer = Some(PeerPrefill::open(p.handle, self.cap, m, s, experts)?);
+                    }
+                    self.peer.as_ref().map(|pp| pp.0)
+                } else {
+                    None
+                }
             }
-            let table = peer_rows(&ids, k, &theirs)?;
-            device.memcpy_htod(&table, &mut self.peer_rows.slice_mut(..2 * rows))?;
+            None => None,
+        };
+        if let Some(pp) = peer {
+            let bytes: Vec<u8> = theirs.iter().map(|&b| u8::from(b)).collect();
+            let routed_bytes: Vec<u8> = routed.iter().map(|&b| u8::from(b)).collect();
+            device.memcpy_htod(&bytes, &mut self.theirs)?;
             // SAFETY: `x` holds `t` rows, `ids` and `w` `t * k` entries on
-            // this device, ready on `stream`; `rows <= max_entries`.
-            let status = unsafe {
-                ffi::neuron_peer_launch(
-                    p.handle,
-                    experts.layer as i32,
-                    x as *const f32,
-                    address(&self.ids) as *const u32,
-                    address(&self.w) as *const f32,
-                    t as i32,
-                    k as i32,
-                    stream,
-                )
-            };
-            ensure!(
-                status == 0,
-                "peer expert launch failed with status {status}"
-            );
+            // this device, ready on `stream`; `routed_bytes` one byte per
+            // expert; `t <= cap`, the peer's buffers' size.
+            unsafe {
+                check(
+                    ffi::neuron_peer_prefill_launch(
+                        pp,
+                        experts.layer as i32,
+                        x as *const f32,
+                        address(&self.ids) as *const i32,
+                        address(&self.w) as *const f32,
+                        t as i64,
+                        routed_bytes.as_ptr(),
+                        experts.gu_type,
+                        experts.d_type,
+                        experts.gu_row,
+                        experts.d_row,
+                        experts.up_off,
+                        experts.down_off,
+                        stream,
+                    ),
+                    "peer experts",
+                )?;
+            }
         }
 
         // ---- the shared expert, queued before the routed experts so it
@@ -589,25 +613,23 @@ impl PrefillMoe {
             }
         }
 
-        if let Some(p) = peer {
-            let (owner, entry) = (
-                address(&self.peer_rows),
-                address(&self.peer_rows) + (rows * 4) as u64,
-            );
-            // SAFETY: `peer_rows` holds the `rows` owners then the `rows`
-            // pairs, `slot` the `rows` pairs' rows of `dm`; on `stream`.
-            let status = unsafe {
-                ffi::neuron_peer_join_slots(
-                    p.handle,
-                    owner as *const i32,
-                    entry as *const i32,
-                    address(&self.slot) as *const i32,
-                    address(&self.dm) as *mut f32,
-                    rows as i32,
-                    stream,
-                )
-            };
-            ensure!(status == 0, "peer expert join failed with status {status}");
+        if peer.is_some() {
+            // SAFETY: `ids`, `slot` hold the `rows` pairs, `theirs` one byte
+            // per expert, `dm` the pairs' rows; on `stream`.
+            unsafe {
+                check(
+                    ffi::neuron_prefill_zero_slots(
+                        address(&self.ids) as *const i32,
+                        address(&self.theirs) as *const u8,
+                        address(&self.slot) as *const i32,
+                        address(&self.dm) as *mut f32,
+                        rows as i32,
+                        n as i64,
+                        stream,
+                    ),
+                    "peer rows",
+                )?;
+            }
         }
 
         // SAFETY: as above.
@@ -625,6 +647,16 @@ impl PrefillMoe {
                 ),
                 "moe combine",
             )?;
+        }
+        if let Some(pp) = peer {
+            // SAFETY: `bo` holds `t` rows on this device; the add waits
+            // for the peer's launch above.
+            unsafe {
+                check(
+                    ffi::neuron_peer_prefill_add(pp, bo as *mut f32, t as i64, stream),
+                    "peer sums",
+                )?;
+            }
         }
         Ok(())
     }
@@ -731,5 +763,51 @@ impl PrefillMoe {
             n,
         )?;
         Ok(())
+    }
+}
+
+/// A peer card's share of the prompt path's experts (`neuron_peer_prefill_*`):
+/// per layer it takes the chunk's rows, runs the fused prompt kernels over
+/// the routed experts it holds, and returns one weighted sum per token.
+struct PeerPrefill(*mut c_void);
+
+// SAFETY: used only from the device worker that owns the decoder; the
+// shim sets the device it needs on every call.
+unsafe impl Send for PeerPrefill {}
+
+impl PeerPrefill {
+    fn open(
+        peer: *mut c_void,
+        cap: usize,
+        m: &MoeShapes,
+        s: &GdnShapes,
+        experts: &PrefillLayer,
+    ) -> Result<Self> {
+        // SAFETY: `peer` is a live peer tier; the rest are sizes.
+        let handle = unsafe {
+            ffi::neuron_peer_prefill_open(
+                peer,
+                cap as i64,
+                m.k as i32,
+                s.n_embd as i64,
+                m.n_ff as i64,
+                m.experts as i32,
+                experts.gu_type,
+                experts.d_type,
+            )
+        };
+        ensure!(
+            !handle.is_null(),
+            "the peer card's share of the prompt path could not be opened"
+        );
+        Ok(Self(handle))
+    }
+}
+
+impl Drop for PeerPrefill {
+    fn drop(&mut self) {
+        // SAFETY: opened by `neuron_peer_prefill_open`, closed once; the
+        // close waits for the peer's stream.
+        unsafe { ffi::neuron_peer_prefill_close(self.0) };
     }
 }

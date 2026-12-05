@@ -116,21 +116,6 @@ unsafe extern "C" {
         k: i32,
         stream: *mut c_void,
     ) -> i32;
-    /// `neuron_peer_join` for a prompt chunk's grouped rows. Per peer
-    /// output row r (`t * k + rank`, as `neuron_peer_launch` lays them
-    /// out), `owner[r]` says whether the peer computed it and `entry[r]`
-    /// which routed pair it is; that pair's row of `dst` is `slot[pair]`.
-    pub fn neuron_peer_join_slots(
-        handle: *mut c_void,
-        owner: *const i32,
-        entry: *const i32,
-        slot: *const i32,
-        dst: *mut f32,
-        entries: i32,
-        stream: *mut c_void,
-    ) -> i32;
-    /// Routed outputs per call the peer has room for.
-    pub fn neuron_peer_max_entries(handle: *mut c_void) -> i32;
     pub fn neuron_peer_held(handle: *mut c_void) -> i64;
     pub fn neuron_peer_bytes(handle: *mut c_void) -> usize;
     pub fn neuron_peer_close(handle: *mut c_void);
@@ -568,6 +553,62 @@ unsafe extern "C" {
         sg: *const f32,
         bo: *mut f32,
         t: i64,
+        stream: *mut c_void,
+    ) -> i32;
+    /// A peer card's share of the prompt path over the peer tier `peer`
+    /// (from `neuron_peer_open`), for chunks of up to `cap` tokens of `k`
+    /// experts. Null if that card cannot run the fused kernels for these
+    /// types, or on failure. Closed with `neuron_peer_prefill_close`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn neuron_peer_prefill_open(
+        peer: *mut c_void,
+        cap: i64,
+        k: i32,
+        n: i64,
+        n_ff: i64,
+        n_expert: i32,
+        gu_type: i32,
+        d_type: i32,
+    ) -> *mut c_void;
+    /// Queues the peer's share of `layer` for `t` tokens (`x`, `ids`, `w`
+    /// on the primary, ready on `stream`): the routed experts it holds,
+    /// summed per token. `routed` is one host byte per expert.
+    #[allow(clippy::too_many_arguments)]
+    pub fn neuron_peer_prefill_launch(
+        handle: *mut c_void,
+        layer: i32,
+        x: *const f32,
+        ids: *const i32,
+        w: *const f32,
+        t: i64,
+        routed: *const u8,
+        gu_type: i32,
+        d_type: i32,
+        gu_row: usize,
+        d_row: usize,
+        up_off: usize,
+        down_off: usize,
+        stream: *mut c_void,
+    ) -> i32;
+    /// Adds the peer's sums of its last launch to `bo` (`t` rows), after
+    /// the work on `stream` and the peer's.
+    pub fn neuron_peer_prefill_add(
+        handle: *mut c_void,
+        bo: *mut f32,
+        t: i64,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn neuron_peer_prefill_close(handle: *mut c_void);
+    /// Zeroes row `slot[i]` of `dm` (`n` floats) for each of the `rows`
+    /// pairs whose expert `ids[i]` is marked in `theirs` (one device byte
+    /// per expert).
+    pub fn neuron_prefill_zero_slots(
+        ids: *const i32,
+        theirs: *const u8,
+        slot: *const i32,
+        dm: *mut f32,
+        rows: i32,
+        n: i64,
         stream: *mut c_void,
     ) -> i32;
     pub fn neuron_prefill_dequant_q8_0_f16(
