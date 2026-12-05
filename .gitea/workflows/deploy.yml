@@ -287,7 +287,7 @@ jobs:
               NEURON_EXPERT_PEER_RESERVE_MB=4096
               NEURON_STRATA_DENSE=1
               STRATA_EXP_MODE=8
-              NEURON_PREFILL_CHUNK_TOKENS=2048
+              NEURON_PREFILL_CHUNK_TOKENS=4096
               NEURON_CUDA_EVENT_TRACKING=0
           # benjy: the everyday class (Qwen3-8B) plus the cold-swap
           # targets that take turns with it -- Z-Image and ACE-Step music.
