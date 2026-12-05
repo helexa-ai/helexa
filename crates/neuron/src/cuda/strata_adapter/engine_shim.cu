@@ -350,6 +350,25 @@ int neuron_ple_postops(const float* projected_key, const float* hidden, const fl
     });
 }
 
+// The prompt path's PLE post-ops over `t` tokens at once (#428), the
+// arithmetic of `t` calls of the above with the history advanced after
+// each: `key` (t x hc*n, normalized in place), `hidden` (t x hc*n, the
+// result), `value` (t x n); `query_norm`, `gated` (t x hc*n) and `gate`
+// (t x hc) are scratch.
+int neuron_ple_postops_batch(float* key, float* hidden, const float* value, float* history,
+                             const float* norm_key, const float* norm_query, const float* norm_conv,
+                             const uint16_t* conv1d_f16, float* query_norm, float* gated, float* gate, int t,
+                             void* stream) {
+    return guarded([&] {
+        k::PleWeights w;
+        w.norm_key = norm_key;
+        w.norm_query = norm_query;
+        w.norm_conv = norm_conv;
+        w.conv1d_f16 = conv1d_f16;
+        k::native_ple_postops_batch(key, hidden, value, history, w, query_norm, gated, gate, t, stream);
+    });
+}
+
 int neuron_ple_history_advance(float* hist, const float* normalized, int channels, void* stream) {
     return guarded([&] {
         ple_history_kernel<<<(channels + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(

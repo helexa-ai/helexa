@@ -748,8 +748,9 @@ impl NativeDecoder {
             }
             for i in 0..self.layers.len() {
                 if i == self.ple_layer {
+                    let region = p.moe.idle_region();
                     self.ple
-                        .forward_rows(ngram_rows, r, t, stream)
+                        .forward_rows(&self.device, ngram_rows, r, t, region, stream)
                         .with_context(|| format!("PLE (layer {i})"))?;
                 }
                 let layer = &mut self.layers[i];

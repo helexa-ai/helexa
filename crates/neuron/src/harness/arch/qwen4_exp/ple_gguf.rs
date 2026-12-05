@@ -17,6 +17,7 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use candle_core::{Device, Tensor};
 use memmap2::{Advice, Mmap};
+use rayon::prelude::*;
 
 use super::gguf_index::GgufIndex;
 use super::ple::NGramTable;
@@ -109,18 +110,47 @@ impl GgufNGramTable {
             rows.len(),
             self.head_dim
         );
-        for (&row, dst) in rows.iter().zip(out.chunks_exact_mut(self.head_dim)) {
-            ensure!(
-                row >= 0 && (row as usize) < self.rows,
-                "n-gram row {row} outside the table's {}",
-                self.rows
-            );
-            let start = self.offset + row as usize * self.row_bytes;
-            dequant_row(&self.map[start..start + self.row_bytes], dst);
-        }
-        Ok(())
+        let table = &self.map[self.offset..self.offset + self.rows * self.row_bytes];
+        gather_rows(table, self.row_bytes, self.head_dim, rows, out)
     }
 }
+
+/// Dequantises `rows` of `table` (whole rows of `row_bytes`), in order,
+/// into `out` (`head_dim` values a row).
+fn gather_rows(
+    table: &[u8],
+    row_bytes: usize,
+    head_dim: usize,
+    rows: &[i64],
+    out: &mut [f32],
+) -> Result<()> {
+    let count = table.len() / row_bytes;
+    if let Some(&row) = rows.iter().find(|&&r| r < 0 || r as usize >= count) {
+        anyhow::bail!("n-gram row {row} outside the table's {count}");
+    }
+    let one = |(&row, dst): (&i64, &mut [f32])| {
+        let start = row as usize * row_bytes;
+        dequant_row(&table[start..start + row_bytes], dst);
+    };
+    // A prompt's rows are random reads of a table far larger than the
+    // page cache keeps hot: each is a page fault, so a long prompt
+    // spreads them over threads. A decode step's handful stays on the
+    // caller's.
+    if rows.len() >= PARALLEL_ROWS {
+        rows.par_iter()
+            .zip(out.par_chunks_exact_mut(head_dim))
+            .with_min_len(64)
+            .for_each(one);
+    } else {
+        rows.iter()
+            .zip(out.chunks_exact_mut(head_dim))
+            .for_each(one);
+    }
+    Ok(())
+}
+
+/// Row counts from which a gather runs on the thread pool.
+const PARALLEL_ROWS: usize = 512;
 
 /// One IQ4_NL row into f32: per block, value `j` is the low nibble of
 /// code byte `j` for `j < 16`, else the high nibble of byte `j - 16`.
@@ -206,6 +236,60 @@ mod tests {
         for j in 0..16 {
             assert_eq!(out[j], 2.0 * f32::from(CODEBOOK[j]), "low {j}");
             assert_eq!(out[16 + j], 2.0 * f32::from(CODEBOOK[15 - j]), "high {j}");
+        }
+    }
+
+    /// A table of two-block rows, each row's scale and codes its own, so
+    /// a row landing in another's slot shows.
+    fn table(rows: usize) -> Vec<u8> {
+        let mut t = Vec::with_capacity(rows * 2 * BLOCK_BYTES);
+        for r in 0..rows {
+            for b in 0..2 {
+                // f16 scales 1.0 .. 1.99, distinct per row and block.
+                let scale = 0x3c00u16 + ((r * 2 + b) % 1000) as u16;
+                t.extend(scale.to_le_bytes());
+                t.extend((0..16).map(|j| ((r + b + j) % 256) as u8));
+            }
+        }
+        t
+    }
+
+    /// A prompt-sized gather (on the thread pool) is row for row the
+    /// single-threaded one, in order, repeats included.
+    #[test]
+    fn a_parallel_gather_matches_row_by_row() {
+        let (rows, head_dim) = (3000, 2 * BLOCK);
+        let t = table(rows);
+        let row_bytes = 2 * BLOCK_BYTES;
+        let want_rows: Vec<i64> = (0..PARALLEL_ROWS as i64 * 3)
+            .map(|i| (i * 7919 + 13) % rows as i64)
+            .collect();
+        let mut got = vec![0f32; want_rows.len() * head_dim];
+        gather_rows(&t, row_bytes, head_dim, &want_rows, &mut got).unwrap();
+        for (i, &r) in want_rows.iter().enumerate() {
+            let mut one = vec![0f32; head_dim];
+            let at = r as usize * row_bytes;
+            dequant_row(&t[at..at + row_bytes], &mut one);
+            assert_eq!(
+                &got[i * head_dim..(i + 1) * head_dim],
+                one.as_slice(),
+                "row {i} ({r})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_past_the_table_is_refused_on_both_paths() {
+        let t = table(4);
+        let row_bytes = 2 * BLOCK_BYTES;
+        for n in [3, PARALLEL_ROWS] {
+            let mut rows = vec![1i64; n];
+            rows[n - 1] = 4;
+            let mut out = vec![0f32; n * 2 * BLOCK];
+            assert!(
+                gather_rows(&t, row_bytes, 2 * BLOCK, &rows, &mut out).is_err(),
+                "{n} rows"
+            );
         }
     }
 }

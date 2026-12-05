@@ -590,6 +590,7 @@ impl Qwen4ExpForCausalLM {
             );
         }
         let ids = input_ids.flatten_all()?.to_vec1::<u32>()?;
+        let started = std::time::Instant::now();
         let ngram = self
             .ngram
             .as_mut()
@@ -601,6 +602,11 @@ impl Qwen4ExpForCausalLM {
             )?
             .squeeze(0)?
             .contiguous()?;
+        tracing::debug!(
+            tokens = ids.len(),
+            ms = started.elapsed().as_millis() as u64,
+            "prompt n-gram rows gathered"
+        );
         if let Err(e) = dec.prefill(&ids, offset, &ngram, chunk) {
             // Part-written: the sequence must start again.
             native.active = false;

@@ -10,6 +10,12 @@
 //! residual += gated + silu(conv(normalized))   Strata's native_ple_postops
 //! history  <- history[1..] ++ normalized       9 rows per channel
 //! ```
+//!
+//! A prompt chunk runs the same block over all its tokens at once, as
+//! Strata's prompt path does: both projections as FP16 GEMMs over the
+//! chunk, then the post-ops batched. The conv history looks like a
+//! recurrence but is not one: each token's normalized row depends on that
+//! token alone, so the conv reads earlier rows of the same batch.
 
 use std::ffi::c_void;
 
@@ -19,6 +25,8 @@ use candle_core::{CudaDevice, DType, Tensor};
 
 use super::attn::{mmvq, quantize};
 use super::gdn::{GdnShapes, check};
+use super::prefill_hc::dequant_q8_0;
+use super::prefill_moe::{Elem, gemm};
 use super::weights::{DeviceTensor, GGML_Q8_0, Gguf};
 use crate::cuda::strata as ffi;
 
@@ -64,8 +72,20 @@ pub struct PleNative {
     gated: CudaSlice<f32>,
     conv: CudaSlice<f32>,
     host: Pinned,
+    /// A projection dequantized to FP16 for the prompt path's GEMMs
+    /// (`n_embd * hc * n_embd`), allocated by the first prompt.
+    prompt_w: Option<CudaSlice<u16>>,
+    hc: usize,
     n_embd: usize,
     wide: usize,
+}
+
+/// Scratch a prompt chunk's block borrows: `bytes` at `address`, idle
+/// while the block runs (it is rewritten later in the same layer).
+#[derive(Clone, Copy)]
+pub struct Region {
+    pub address: u64,
+    pub bytes: usize,
 }
 
 impl PleNative {
@@ -122,6 +142,8 @@ impl PleNative {
             gated: device.alloc_zeros::<f32>(wide)?,
             conv: device.alloc_zeros::<f32>(wide)?,
             host: Pinned(host),
+            prompt_w: None,
+            hc: s.hc,
             n_embd,
             wide,
         })
@@ -153,32 +175,91 @@ impl PleNative {
         self.block(residual, stream)
     }
 
-    /// The block for `t` consecutive tokens of a prompt chunk, one at a
-    /// time (the conv history is a recurrence): `rows` holds their n-gram
-    /// rows (`t * n_embd` f32 on the device), `residual` their residual
-    /// rows, updated in place.
+    /// The block for `t` consecutive tokens of a prompt chunk at once:
+    /// `rows` holds their n-gram rows (`t * n_embd` f32 on the device),
+    /// `residual` their residual rows, updated in place. The per-token
+    /// buffers are carved from `region`, in as many sub-batches as it
+    /// takes.
     pub fn forward_rows(
-        &self,
+        &mut self,
+        device: &CudaDevice,
         rows: u64,
         residual: u64,
         t: usize,
+        region: Region,
         stream: *mut c_void,
     ) -> Result<()> {
-        let row = (self.n_embd * 4) as u64;
-        for i in 0..t as u64 {
-            // SAFETY: `rows` holds `t` rows of `n_embd` f32, `emb` one.
-            unsafe {
-                check(
-                    ffi::neuron_prefill_copy(
-                        address(&self.emb) as *mut c_void,
-                        (rows + i * row) as *const c_void,
-                        row,
+        let (n, wide, hc) = (self.n_embd, self.wide, self.hc);
+        if self.prompt_w.is_none() {
+            self.prompt_w = Some(device.alloc_zeros::<u16>(n * wide)?);
+        }
+        let wq = self.prompt_w.as_ref().map_or(0, address);
+        let aligned = |bytes: usize| bytes.div_ceil(256) * 256;
+        // key, the normalized query and the gated values (hc * n f32
+        // each), the value (n f32), the gate (hc f32), the FP16 input.
+        let per_token = 3 * wide * 4 + n * 4 + hc * 4 + n * 2;
+        let batch = (region.bytes.saturating_sub(6 * 256) / per_token).min(t);
+        ensure!(
+            batch > 0,
+            "{} bytes of scratch hold no PLE token ({per_token} bytes each)",
+            region.bytes
+        );
+        let mut start = 0;
+        while start < t {
+            let nb = batch.min(t - start);
+            let mut at = region.address;
+            let mut carve = |bytes: usize| {
+                let p = at;
+                at += aligned(bytes) as u64;
+                p
+            };
+            let key = carve(nb * wide * 4);
+            let query = carve(nb * wide * 4);
+            let gated = carve(nb * wide * 4);
+            let value = carve(nb * n * 4);
+            let gate = carve(nb * hc * 4);
+            let x16 = carve(nb * n * 2);
+            // SAFETY: `rows` holds `t` rows of `n` f32, `x16` room for `nb`
+            // rows of halves.
+            check(
+                unsafe {
+                    ffi::neuron_prefill_to_f16(
+                        (rows + (start * n * 4) as u64) as *const f32,
+                        x16 as *mut u16,
+                        (nb * n) as i64,
                         stream,
-                    ),
-                    "PLE row copy",
-                )?;
-            }
-            self.block(residual + i * (self.wide * 4) as u64, stream)?;
+                    )
+                },
+                "PLE input",
+            )?;
+            dequant_q8_0(self.key_w.address(), n * wide, wq, stream)?;
+            gemm(device, Elem::F16, x16, wq, key, nb, wide, n)?;
+            dequant_q8_0(self.value_w.address(), n * n, wq, stream)?;
+            gemm(device, Elem::F16, x16, wq, value, nb, n, n)?;
+            // SAFETY: every span is carved above for `nb` tokens, the
+            // residual holds `t` rows of `wide`, and the weights are the
+            // block's own.
+            check(
+                unsafe {
+                    ffi::neuron_ple_postops_batch(
+                        key as *mut f32,
+                        (residual + (start * wide * 4) as u64) as *mut f32,
+                        value as *const f32,
+                        address(&self.history) as *mut f32,
+                        self.norm_key.address() as *const f32,
+                        self.norm_query.address() as *const f32,
+                        self.norm_conv.address() as *const f32,
+                        self.conv_w.address() as *const u16,
+                        query as *mut f32,
+                        gated as *mut f32,
+                        gate as *mut f32,
+                        nb as i32,
+                        stream,
+                    )
+                },
+                "PLE (prompt)",
+            )?;
+            start += nb;
         }
         Ok(())
     }

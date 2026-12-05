@@ -376,6 +376,15 @@ impl PrefillMoe {
     /// The MoE block of one layer over `t` rows: `x` is `(t, n_embd)`
     /// f32, `bo` receives `(t, n_embd)` f32.
     #[allow(clippy::too_many_arguments)]
+    /// Scratch idle outside this block's own run: the routed experts'
+    /// output rows, which other blocks of the layer may borrow.
+    pub fn idle_region(&self) -> super::ple::Region {
+        super::ple::Region {
+            address: address(&self.dm),
+            bytes: self.dm.len() * 4,
+        }
+    }
+
     pub fn forward(
         &mut self,
         device: &CudaDevice,

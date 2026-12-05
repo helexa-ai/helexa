@@ -481,6 +481,26 @@ unsafe extern "C" {
         gate_stride: i32,
         stream: *mut c_void,
     ) -> i32;
+    /// [`neuron_ple_postops`] over `t` prompt tokens at once, the history
+    /// advanced past them: `key` (normalized in place) and `hidden` (the
+    /// result) `t` rows of `hc * n`, `value` `t` rows of `n`; the rest
+    /// scratch (`query_norm`, `gated`: `t * hc * n`, `gate`: `t * hc`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn neuron_ple_postops_batch(
+        key: *mut f32,
+        hidden: *mut f32,
+        value: *const f32,
+        history: *mut f32,
+        norm_key: *const f32,
+        norm_query: *const f32,
+        norm_conv: *const f32,
+        conv1d_f16: *const u16,
+        query_norm: *mut f32,
+        gated: *mut f32,
+        gate: *mut f32,
+        t: i32,
+        stream: *mut c_void,
+    ) -> i32;
     /// Shifts PLE's row-fastest conv history by one and appends `normalized`.
     pub fn neuron_ple_history_advance(
         hist: *mut f32,
