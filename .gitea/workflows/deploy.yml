@@ -262,6 +262,11 @@ jobs:
           # 9 GB it OOMed in prefill and poisoned the model. The 24,576
           # context is a 16k prompt plus an 8k reply: the longest prompt
           # measured on this stack so far (QSA keeps it on the engine).
+          # Prompts are read in 8,192-token chunks (#428): a private
+          # neuron peaked at 27.9 GB on Strata's 16k prompt with them and
+          # the 7 GB tier, against 3.8 s for that prompt; a 9 GB tier
+          # peaked at 29.9 GB, too close to the card with the snapshots
+          # service adds.
           # The second 5090 is a peer expert tier: it holds the next
           # ~27 GiB of hot experts and computes their outputs beside the
           # first card's, which more than doubled decode on a private
@@ -287,7 +292,7 @@ jobs:
               NEURON_EXPERT_PEER_RESERVE_MB=4096
               NEURON_STRATA_DENSE=1
               STRATA_EXP_MODE=8
-              NEURON_PREFILL_CHUNK_TOKENS=4096
+              NEURON_PREFILL_CHUNK_TOKENS=8192
               NEURON_CUDA_EVENT_TRACKING=0
           # benjy: the everyday class (Qwen3-8B) plus the cold-swap
           # targets that take turns with it -- Z-Image and ACE-Step music.
