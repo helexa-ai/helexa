@@ -27,12 +27,15 @@
 //!   the prompt token by token, with candle's after its prefill; and runs
 //!   the serving sequence (prefill, decode, snapshot, a second request).
 //!
-//! `PROBE_IMAGE=<png or jpeg>` checks an image prompt on the native
+//! `PROBE_IMAGE=<png or jpeg>[:<another>...]` checks an image prompt on the native
 //! prefill (`PROBE_NATIVE_PREFILL=<chunk>`, default 2048): text, the
 //! image's placeholders, more text, then decode steps, through candle and
 //! through the engine. The same ids as plain text (no image rows, plain
 //! positions) are the yardstick for how far the two prefills differ
 //! anyway. `STEPS` sizes the engine's caches: it must cover the prompt.
+//! `PROBE_IMAGE_QUESTION` makes the text around the image a chat turn
+//! asking about it, and prints both paths' likeliest answers, so a fault
+//! in how the image is placed shows as a wrong answer, not only as KL.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -170,9 +173,10 @@ fn main() -> Result<()> {
         }
         Ok(())
     };
-    if let Some(image) = std::env::var_os("PROBE_IMAGE") {
+    if let Some(images) = std::env::var_os("PROBE_IMAGE") {
         model.attach_native_decoder(engine);
-        return image_parity(&mut model, &device, hf, &paths, Path::new(&image), &tokens);
+        let images: Vec<_> = std::env::split_paths(&images).collect();
+        return image_parity(&mut model, &device, hf, &paths, &images, &tokens);
     }
     if let Some(n) = std::env::var("PROBE_PREFILL")
         .ok()
@@ -567,7 +571,7 @@ fn image_parity(
     device: &Device,
     hf: &Path,
     paths: &[std::path::PathBuf],
-    image: &Path,
+    images: &[std::path::PathBuf],
     tokens: &[u32],
 ) -> Result<()> {
     use base64::Engine;
@@ -599,90 +603,160 @@ fn image_parity(
     model.attach_vision(Vision::new(tower, device.clone()));
     let factor = model.vision_grid_factor().context("no vision tower")?;
 
-    let ext = image.extension().and_then(|e| e.to_str()).unwrap_or("png");
-    let mime = if ext.eq_ignore_ascii_case("png") {
-        "png"
-    } else {
-        "jpeg"
-    };
-    let uri = format!(
-        "data:image/{mime};base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(std::fs::read(image)?)
-    );
-    let (px, h, w) = preprocess_data_uri(&uri, &PreprocessProfile::qwen3_6())?;
-    let (h, w) = (h as usize, w as usize);
-    let pixels = Tensor::from_vec(px, (3, h, w), device)?;
-    let n_image = (h / factor) * (w / factor);
-
-    let (before, after, decode) = (16, 32, 16);
-    if tokens.len() < before + after + decode {
-        bail!(
-            "needs {} tokens, have {}",
-            before + after + decode,
-            tokens.len()
-        );
-    }
-    let mut prompt: Vec<u32> = tokens[..before].to_vec();
-    prompt.push(start_id);
-    prompt.extend(std::iter::repeat_n(image_id, n_image));
-    prompt.push(end_id);
-    prompt.extend(&tokens[before..before + after]);
-    let follow = &tokens[before + after..before + after + decode];
-    println!(
-        "image {w}x{h}: {n_image} image tokens, prompt {}",
-        prompt.len()
-    );
-
-    // One request: the prompt (as an image prompt, or as plain text), then
-    // the decode steps, all on candle or all on the engine.
-    let mut run = |native: bool, with_image: bool| -> Result<(Vec<Vec<f32>>, f64)> {
-        model.clear_kv_cache()?;
-        model.set_native_prefill(native.then_some(chunk));
-        model.set_native_prefill_images(native);
-        model.set_native_decode(native);
-        device.synchronize()?;
-        let started = std::time::Instant::now();
-        let last = if with_image {
-            model.prefill_with_images_chunked(&prompt, 0, &[pixels.clone()], image_id, chunk)?
+    for image in images {
+        println!("== {}", image.display());
+        let ext = image.extension().and_then(|e| e.to_str()).unwrap_or("png");
+        let mime = if ext.eq_ignore_ascii_case("png") {
+            "png"
         } else {
-            let mut last = None;
-            for start in (0..prompt.len()).step_by(chunk) {
-                let end = (start + chunk).min(prompt.len());
-                let ids = Tensor::new(&prompt[start..end], device)?.unsqueeze(0)?;
-                last = Some(model.forward(&ids, start)?);
-            }
-            last.context("an empty prompt")?
+            "jpeg"
         };
-        device.synchronize()?;
-        let ms = started.elapsed().as_secs_f64() * 1e3;
-        let mut out = vec![last.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?];
-        for (k, &token) in follow.iter().enumerate() {
-            let ids = Tensor::new(&[[token]], device)?;
-            out.push(
-                model
-                    .forward(&ids, prompt.len() + k)?
-                    .to_dtype(DType::F32)?
-                    .flatten_all()?
-                    .to_vec1()?,
+        let uri = format!(
+            "data:image/{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(std::fs::read(image)?)
+        );
+        let (px, h, w) = preprocess_data_uri(&uri, &PreprocessProfile::qwen3_6())?;
+        let (h, w) = (h as usize, w as usize);
+        let pixels = Tensor::from_vec(px, (3, h, w), device)?;
+        let n_image = (h / factor) * (w / factor);
+
+        // PROBE_IMAGE_QUESTION: one chat turn asking about the image, so the
+        // answer depends on what it shows and where (PROBE_IMAGE_ANSWER is
+        // decoded after it); else synthetic ids around the image.
+        let tokenizer = tokenizers::Tokenizer::from_file(hf.join("tokenizer.json"))
+            .map_err(|e| anyhow::anyhow!("load tokenizer.json: {e}"))?;
+        let encode = |text: &str| -> Result<Vec<u32>> {
+            Ok(tokenizer
+                .encode(text, false)
+                .map_err(|e| anyhow::anyhow!("tokenize: {e}"))?
+                .get_ids()
+                .to_vec())
+        };
+        let (head, tail, follow) = match std::env::var("PROBE_IMAGE_QUESTION") {
+            Ok(question) => (
+                encode("<|im_start|>user\n")?,
+                encode(&format!(
+                    "{question}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                ))?,
+                encode(
+                    &std::env::var("PROBE_IMAGE_ANSWER")
+                        .unwrap_or_else(|_| "The cat is on the left.".into()),
+                )?,
+            ),
+            Err(_) => {
+                let (before, after, decode) = (16, 32, 16);
+                if tokens.len() < before + after + decode {
+                    bail!(
+                        "needs {} tokens, have {}",
+                        before + after + decode,
+                        tokens.len()
+                    );
+                }
+                (
+                    tokens[..before].to_vec(),
+                    tokens[before..before + after].to_vec(),
+                    tokens[before + after..before + after + decode].to_vec(),
+                )
+            }
+        };
+        let decode = follow.len();
+        let mut prompt = head;
+        prompt.push(start_id);
+        prompt.extend(std::iter::repeat_n(image_id, n_image));
+        prompt.push(end_id);
+        prompt.extend(&tail);
+        let follow = &follow[..];
+        println!(
+            "image {w}x{h}: {n_image} image tokens, prompt {}",
+            prompt.len()
+        );
+        // The prompt's own next-token distribution, as the three likeliest.
+        let top = |logits: &[f32]| -> String {
+            let p = softmax(logits);
+            let mut idx: Vec<usize> = (0..p.len()).collect();
+            idx.sort_by(|&a, &b| p[b].total_cmp(&p[a]));
+            idx[..3]
+                .iter()
+                .map(|&i| {
+                    let t = tokenizer.decode(&[i as u32], false).unwrap_or_default();
+                    format!("{t:?} {:.3}", p[i])
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+
+        // One request: the prompt (as an image prompt, or as plain text), then
+        // the decode steps, all on candle or all on the engine.
+        // `prefill`: the prompt on the native path; `decode`: the steps
+        // after it on the engine (from candle's state when it prefilled).
+        let mut run = |prefill: bool,
+                       decode: bool,
+                       with_image: bool|
+         -> Result<(Vec<Vec<f32>>, f64)> {
+            model.clear_kv_cache()?;
+            model.set_native_prefill(prefill.then_some(chunk));
+            model.set_native_prefill_images(prefill);
+            model.set_native_decode(decode);
+            device.synchronize()?;
+            let started = std::time::Instant::now();
+            let last = if with_image {
+                model.prefill_with_images_chunked(&prompt, 0, &[pixels.clone()], image_id, chunk)?
+            } else {
+                let mut last = None;
+                for start in (0..prompt.len()).step_by(chunk) {
+                    let end = (start + chunk).min(prompt.len());
+                    let ids = Tensor::new(&prompt[start..end], device)?.unsqueeze(0)?;
+                    last = Some(model.forward(&ids, start)?);
+                }
+                last.context("an empty prompt")?
+            };
+            device.synchronize()?;
+            let ms = started.elapsed().as_secs_f64() * 1e3;
+            let mut out = vec![last.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?];
+            for (k, &token) in follow.iter().enumerate() {
+                let ids = Tensor::new(&[[token]], device)?;
+                out.push(
+                    model
+                        .forward(&ids, prompt.len() + k)?
+                        .to_dtype(DType::F32)?
+                        .flatten_all()?
+                        .to_vec1()?,
+                );
+            }
+            Ok((out, ms))
+        };
+        if std::env::var_os("PROBE_IMAGE_SPLIT").is_some() {
+            // Candle's image prefill, then the engine's decode (the path
+            // without the native image prefill): what the engine's decode
+            // after an image adds on its own.
+            let (want, _) = run(false, false, true)?;
+            let (got, _) = run(false, true, true)?;
+            let (mean, worst, agree) = compare(&want[1..], &got[1..]);
+            println!(
+                "candle image prefill, engine decode: {decode} decode steps mean KL {mean:.4e}, \
+                 worst {worst:.4e}, top-1 {agree}/{decode}"
             );
         }
-        Ok((out, ms))
-    };
-    for with_image in [true, false] {
-        let (want, candle_ms) = run(false, with_image)?;
-        let (got, native_ms) = run(true, with_image)?;
-        let (prefill_kl, _, _) = compare(&want[..1], &got[..1]);
-        let (mean, worst, agree) = compare(&want, &got);
-        println!(
-            "{}: prefill KL {prefill_kl:.4e} (candle {candle_ms:.0} ms, native {native_ms:.0} ms); \
-             with {decode} decode steps mean KL {mean:.4e}, worst {worst:.4e}, top-1 {agree}/{}",
+        for with_image in [true, false] {
+            let (want, candle_ms) = run(false, false, with_image)?;
+            let (got, native_ms) = run(true, true, with_image)?;
+            let (prefill_kl, _, _) = compare(&want[..1], &got[..1]);
             if with_image {
-                "image prompt"
-            } else {
-                "same ids as text"
-            },
-            want.len()
-        );
+                println!("  candle answers: {}", top(&want[0]));
+                println!("  native answers: {}", top(&got[0]));
+            }
+            let (mean, worst, agree) = compare(&want, &got);
+            println!(
+                "{}: prefill KL {prefill_kl:.4e} (candle {candle_ms:.0} ms, native {native_ms:.0} ms); \
+                 with {decode} decode steps mean KL {mean:.4e}, worst {worst:.4e}, top-1 {agree}/{}",
+                if with_image {
+                    "image prompt"
+                } else {
+                    "same ids as text"
+                },
+                want.len()
+            );
+        }
     }
     Ok(())
 }
