@@ -238,8 +238,7 @@ impl PrefillQsa {
                     ti,
                     p0,
                     address(&cache.page_table) as *const i32,
-                    address(&cache.k) as *mut u16,
-                    address(&cache.v) as *mut u16,
+                    &cache.kv(),
                     stream,
                 ),
                 "kv append",
@@ -337,8 +336,7 @@ impl PrefillQsa {
             check(
                 ffi::neuron_prefill_qsa_attn(
                     address(&self.q) as *const f32,
-                    address(&cache.k) as *const u16,
-                    address(&cache.v) as *const u16,
+                    &cache.kv(),
                     address(&cache.page_table) as *const i32,
                     address(&self.ids) as *const i32,
                     address(&self.steps) as *const i32,

@@ -20,6 +20,7 @@
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_gdn.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
@@ -232,6 +233,30 @@ k::GrShapes gr_shapes(int64_t n_embd, int64_t hc, int64_t hc_lr) {
 
 }  // namespace
 
+// A QSA layer's K/V cache, in one of two forms: FP16 values (`k16`, `v16`)
+// or int8 codes with an FP16 scale per 64 values (`kq`, `vq`, `ks`, `vs`).
+// The pointers of the form not in use are null.
+struct NeuronKv {
+    uint16_t* k16;
+    uint16_t* v16;
+    int8_t* kq;
+    int8_t* vq;
+    uint16_t* ks;
+    uint16_t* vs;
+};
+
+static strata::kernels::QsaAttnPools pools_of(const NeuronKv* kv, const int32_t* page_table) {
+    strata::kernels::QsaAttnPools p;
+    p.k_pool = kv->k16;
+    p.v_pool = kv->v16;
+    p.k_q = kv->kq;
+    p.v_q = kv->vq;
+    p.k_scale = kv->ks;
+    p.v_scale = kv->vs;
+    p.page_table = page_table;
+    return p;
+}
+
 extern "C" {
 
 const char* neuron_engine_last_error() { return g_last_error.c_str(); }
@@ -385,9 +410,14 @@ uint64_t neuron_qsa_attn_scratch_floats(int64_t cap) {
     return k::qsa_decode_attn_scratch_floats(cap, k::qsa_real_shapes());
 }
 
-int neuron_qsa_kv_append(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
-                         const float* k, const float* v, void* stream) {
-    return guarded([&] { k::kv_append_step(k_pool, v_pool, page_table, step, k, v, k::qsa_real_shapes(), stream); });
+int neuron_qsa_kv_append(const NeuronKv* kv, const int32_t* page_table, const int32_t* step, const float* k,
+                         const float* v, void* stream) {
+    return guarded([&] {
+        if (kv->kq)
+            k::kv_append_q8_step(kv->kq, kv->vq, kv->ks, kv->vs, page_table, step, k, v, k::qsa_real_shapes(), stream);
+        else
+            k::kv_append_step(kv->k16, kv->v16, page_table, step, k, v, k::qsa_real_shapes(), stream);
+    });
 }
 
 int neuron_qsa_indexer_append(const float* raw, const int32_t* step, int32_t pos_base, const float* gamma, float eps,
@@ -425,14 +455,10 @@ int neuron_qsa_select(const float* pooled, const float* dead, const float* q_idx
     });
 }
 
-int neuron_qsa_decode_attn(const float* q, const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table,
-                           const int32_t* ids, const int32_t* step, int64_t cap, float* scratch, float* attn,
-                           void* stream) {
+int neuron_qsa_decode_attn(const float* q, const NeuronKv* kv, const int32_t* page_table, const int32_t* ids,
+                           const int32_t* step, int64_t cap, float* scratch, float* attn, void* stream) {
     return guarded([&] {
-        k::QsaAttnPools pools;
-        pools.k_pool = k_pool;
-        pools.v_pool = v_pool;
-        pools.page_table = page_table;
+        const k::QsaAttnPools pools = pools_of(kv, page_table);
         k::qsa_decode_attn_step(q, pools, ids, step, cap, k::qsa_real_shapes(), scratch, attn, stream);
     });
 }

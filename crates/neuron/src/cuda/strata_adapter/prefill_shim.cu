@@ -181,6 +181,38 @@ void close_peer_prefill(PeerPrefill* p) {
 }
 }  // namespace
 
+// int8 KV codes back to FP16 values, in the pools' order: one FP16 scale
+// per 64 consecutive values.
+__global__ void kv_q8_dequant_kernel(const int8_t* __restrict__ q, const __half* __restrict__ scale,
+                                     __half* __restrict__ out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __float2half((float) q[i] * __half2float(scale[i / 64]));
+}
+
+// A QSA layer's K/V cache, in one of two forms: FP16 values (`k16`, `v16`)
+// or int8 codes with an FP16 scale per 64 values (`kq`, `vq`, `ks`, `vs`).
+// The pointers of the form not in use are null.
+struct NeuronKv {
+    uint16_t* k16;
+    uint16_t* v16;
+    int8_t* kq;
+    int8_t* vq;
+    uint16_t* ks;
+    uint16_t* vs;
+};
+
+static strata::kernels::QsaAttnPools pools_of(const NeuronKv* kv, const int32_t* page_table) {
+    strata::kernels::QsaAttnPools p;
+    p.k_pool = kv->k16;
+    p.v_pool = kv->v16;
+    p.k_q = kv->kq;
+    p.v_q = kv->vq;
+    p.k_scale = kv->ks;
+    p.v_scale = kv->vs;
+    p.page_table = page_table;
+    return p;
+}
+
 extern "C" {
 
 // From strata_shim.cu: the peer tier.
@@ -337,11 +369,17 @@ int neuron_prefill_rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, 
 }
 
 int neuron_prefill_kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table,
-                             uint16_t* k_pool, uint16_t* v_pool, void* stream) {
+                             const NeuronKv* kv, void* stream) {
     return guarded([&] {
-        pf::kv_append(K, V, T, pos0, page_table, k::qsa_real_shapes().page_size, k_pool, v_pool, nullptr, nullptr,
-                      nullptr, nullptr, stream);
+        pf::kv_append(K, V, T, pos0, page_table, k::qsa_real_shapes().page_size, kv->k16, kv->v16, kv->kq, kv->vq,
+                      kv->ks, kv->vs, stream);
     });
+}
+
+int neuron_kv_q8_dequant(const int8_t* q, const uint16_t* scale, uint16_t* out, int64_t n, void* stream) {
+    kv_q8_dequant_kernel<<<blocks_for(n), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        q, reinterpret_cast<const __half*>(scale), reinterpret_cast<__half*>(out), n);
+    return (int) cudaGetLastError();
 }
 
 /// The per-query step entries of cells pos0 .. pos0 + T - 1, host-side:
@@ -381,14 +419,10 @@ int neuron_prefill_qsa_select(const float* pooled, const float* dead, const floa
     });
 }
 
-int neuron_prefill_qsa_attn(const float* q, const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table,
-                            const int32_t* ids, const int32_t* steps, int64_t cap, float* attn, int64_t n_q,
-                            void* stream) {
+int neuron_prefill_qsa_attn(const float* q, const NeuronKv* kv, const int32_t* page_table, const int32_t* ids,
+                            const int32_t* steps, int64_t cap, float* attn, int64_t n_q, void* stream) {
     return guarded([&] {
-        k::QsaAttnPools pools;
-        pools.k_pool = k_pool;
-        pools.v_pool = v_pool;
-        pools.page_table = page_table;
+        const k::QsaAttnPools pools = pools_of(kv, page_table);
         if (!k::qsa_prompt_attn_batch(q, pools, ids, steps, cap, k::qsa_real_shapes(), attn, n_q, stream))
             throw std::runtime_error("the tensor-core prompt attention does not take this geometry");
     });

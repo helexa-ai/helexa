@@ -33,3 +33,10 @@ prompt attention (`qsa_prompt_attn`), with the
 headers they include. Upstream's HIP-only prompt kernels are not
 vendored. neuron calls them through
 `src/cuda/strata_adapter/prefill_shim.cu`.
+
+## int8 KV (#423)
+
+Added from the same Strata revision, unmodified: `kv_q8`
+(`engine/src/kernels/cuda/`), the decode step's int8 K/V append. The
+prompt append and both attention kernels already read and write the int8
+form.

@@ -5,6 +5,21 @@
 
 use std::ffi::{c_char, c_void};
 
+/// A QSA layer's K/V cache, as the shims take it: FP16 values (`k16`,
+/// `v16`) or int8 codes with an FP16 scale per 64 values (`kq`, `vq`,
+/// `ks`, `vs`), the pointers of the other form null. Page layout
+/// `[page][kv_head][cell][head_dim]`; the scales `[...][head_dim / 64]`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NeuronKv {
+    pub k16: *mut u16,
+    pub v16: *mut u16,
+    pub kq: *mut i8,
+    pub vq: *mut i8,
+    pub ks: *mut u16,
+    pub vs: *mut u16,
+}
+
 unsafe extern "C" {
     /// Parity of two real experts against a CPU recomputation. Returns 0
     /// on success.
@@ -397,8 +412,7 @@ unsafe extern "C" {
     /// Appends this step's K and V (f32) to the fp16 paged pools, at the
     /// position in `step` (Strata's QSA step: pos, n_kv, n_bid, width).
     pub fn neuron_qsa_kv_append(
-        k_pool: *mut u16,
-        v_pool: *mut u16,
+        kv: *const NeuronKv,
         page_table: *const i32,
         step: *const i32,
         k: *const f32,
@@ -462,8 +476,7 @@ unsafe extern "C" {
     #[allow(clippy::too_many_arguments)]
     pub fn neuron_qsa_decode_attn(
         q: *const f32,
-        k_pool: *const u16,
-        v_pool: *const u16,
+        kv: *const NeuronKv,
         page_table: *const i32,
         ids: *const i32,
         step: *const i32,
@@ -733,8 +746,15 @@ unsafe extern "C" {
         t: i64,
         pos0: i64,
         page_table: *const i32,
-        k_pool: *mut u16,
-        v_pool: *mut u16,
+        kv: *const NeuronKv,
+        stream: *mut c_void,
+    ) -> i32;
+    /// `n` int8 KV codes to FP16 values, one FP16 scale per 64.
+    pub fn neuron_kv_q8_dequant(
+        q: *const i8,
+        scale: *const u16,
+        out: *mut u16,
+        n: i64,
         stream: *mut c_void,
     ) -> i32;
     pub fn neuron_prefill_qsa_steps(steps: *mut i32, pos0: i64, t: i64);
@@ -766,8 +786,7 @@ unsafe extern "C" {
     ) -> i32;
     pub fn neuron_prefill_qsa_attn(
         q: *const f32,
-        k_pool: *const u16,
-        v_pool: *const u16,
+        kv: *const NeuronKv,
         page_table: *const i32,
         ids: *const i32,
         steps: *const i32,

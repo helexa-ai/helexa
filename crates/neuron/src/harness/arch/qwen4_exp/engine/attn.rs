@@ -45,6 +45,10 @@ pub struct AttnShapes {
     /// shift an image left behind (#314), 0 for text. Baked into a
     /// captured step, so changing it means capturing again.
     pub rope_delta: i32,
+    /// K and V held as int8 codes with an FP16 scale per 64 values rather
+    /// than FP16 values (`NEURON_KV_INT8=1`, #423): half the cache, and
+    /// the prompt attention runs on int8 tensor cores.
+    pub kv_int8: bool,
 }
 
 /// QSA's cells per block (and per KV page).
@@ -158,8 +162,7 @@ impl AttnWeights {
 /// - every raw indexer key as well, f32 `[position][index_dim]`, which
 ///   only a hand-back to candle reads.
 pub struct AttnCache {
-    pub(crate) k: CudaSlice<half::f16>,
-    pub(crate) v: CudaSlice<half::f16>,
+    kv: KvStore,
     pub(crate) page_table: CudaSlice<i32>,
     pub(crate) tail: CudaSlice<f32>,
     pub(crate) dead: CudaSlice<f32>,
@@ -168,7 +171,49 @@ pub struct AttnCache {
     pub(crate) index_keys: CudaSlice<f32>,
 }
 
+/// A layer's K and V, `[page][kv_head][cell][head_dim]`: FP16 values, or
+/// int8 codes with an FP16 scale per 64 values, `[page][kv_head][cell]
+/// [head_dim / 64]`.
+enum KvStore {
+    F16 {
+        k: CudaSlice<half::f16>,
+        v: CudaSlice<half::f16>,
+    },
+    Q8 {
+        k: CudaSlice<i8>,
+        v: CudaSlice<i8>,
+        ks: CudaSlice<u16>,
+        vs: CudaSlice<u16>,
+    },
+}
+
+/// int8 KV's values per FP16 scale.
+const KV_Q8_GROUP: usize = 64;
+
 impl AttnCache {
+    /// The K/V cache as the kernels take it.
+    pub(crate) fn kv(&self) -> ffi::NeuronKv {
+        let null = std::ptr::null_mut();
+        match &self.kv {
+            KvStore::F16 { k, v } => ffi::NeuronKv {
+                k16: address(k) as *mut u16,
+                v16: address(v) as *mut u16,
+                kq: null as *mut i8,
+                vq: null as *mut i8,
+                ks: null,
+                vs: null,
+            },
+            KvStore::Q8 { k, v, ks, vs } => ffi::NeuronKv {
+                k16: null,
+                v16: null,
+                kq: address(k) as *mut i8,
+                vq: address(v) as *mut i8,
+                ks: address(ks) as *mut u16,
+                vs: address(vs) as *mut u16,
+            },
+        }
+    }
+
     pub fn new(device: &CudaDevice, a: &AttnShapes) -> Result<Self> {
         ensure!(
             a.max_len.is_multiple_of(BLOCK),
@@ -178,9 +223,26 @@ impl AttnCache {
         let table: Vec<i32> = (0..pages as i32).collect();
         let mut page_table = device.alloc_zeros::<i32>(pages)?;
         device.memcpy_htod(&table, &mut page_table)?;
+        let n = a.max_len * a.kv_width();
+        let kv = if a.kv_int8 {
+            ensure!(
+                a.head_dim.is_multiple_of(KV_Q8_GROUP),
+                "int8 KV scales 64-value groups of a head"
+            );
+            KvStore::Q8 {
+                k: device.alloc_zeros::<i8>(n)?,
+                v: device.alloc_zeros::<i8>(n)?,
+                ks: device.alloc_zeros::<u16>(n / KV_Q8_GROUP)?,
+                vs: device.alloc_zeros::<u16>(n / KV_Q8_GROUP)?,
+            }
+        } else {
+            KvStore::F16 {
+                k: device.alloc_zeros::<half::f16>(n)?,
+                v: device.alloc_zeros::<half::f16>(n)?,
+            }
+        };
         Ok(Self {
-            k: device.alloc_zeros::<half::f16>(a.max_len * a.kv_width())?,
-            v: device.alloc_zeros::<half::f16>(a.max_len * a.kv_width())?,
+            kv,
             page_table,
             tail: device.alloc_zeros::<f32>((BLOCK - 1) * a.index_dim)?,
             dead: device.alloc_zeros::<f32>(a.index_dim)?,
@@ -193,8 +255,18 @@ impl AttnCache {
     /// Zeroes the caches in place: a captured step keeps its addresses.
     pub fn clear(&mut self, device: &CudaDevice) -> Result<()> {
         let stream = device.cuda_stream();
-        stream.memset_zeros(&mut self.k)?;
-        stream.memset_zeros(&mut self.v)?;
+        match &mut self.kv {
+            KvStore::F16 { k, v } => {
+                stream.memset_zeros(k)?;
+                stream.memset_zeros(v)?;
+            }
+            KvStore::Q8 { k, v, ks, vs } => {
+                stream.memset_zeros(k)?;
+                stream.memset_zeros(v)?;
+                stream.memset_zeros(ks)?;
+                stream.memset_zeros(vs)?;
+            }
+        }
         stream.memset_zeros(&mut self.tail)?;
         stream.memset_zeros(&mut self.dead)?;
         stream.memset_zeros(&mut self.pooled)?;
@@ -239,8 +311,45 @@ impl AttnCache {
                 .to_dtype(DType::F16)?
                 .contiguous()?)
         };
-        copy_into(device, &paged(k)?, &mut self.k)?;
-        copy_into(device, &paged(v)?, &mut self.v)?;
+        match &mut self.kv {
+            KvStore::F16 { k: kc, v: vc } => {
+                copy_into(device, &paged(k)?, kc)?;
+                copy_into(device, &paged(v)?, vc)?;
+            }
+            KvStore::Q8 { .. } => {
+                // Quantized as the prompt append would have: rows
+                // `(len, kv_heads * head_dim)` in f32.
+                let rows = |t: &Tensor| -> Result<CudaSlice<f32>> {
+                    let t = t
+                        .squeeze(0)?
+                        .transpose(0, 1)?
+                        .to_dtype(DType::F32)?
+                        .contiguous()?;
+                    let mut out = device.alloc_zeros::<f32>(len * a.kv_width())?;
+                    copy_into(device, &t, &mut out)?;
+                    Ok(out)
+                };
+                let (kr, vr) = (rows(k)?, rows(v)?);
+                let kv = self.kv();
+                // SAFETY: `kr` and `vr` hold `len` rows; the cache holds
+                // `max_len >= len` cells behind its page table.
+                unsafe {
+                    check(
+                        ffi::neuron_prefill_kv_append(
+                            address(&kr) as *const f32,
+                            address(&vr) as *const f32,
+                            len as i64,
+                            0,
+                            address(&self.page_table) as *const i32,
+                            &kv,
+                            device.cuda_stream().cu_stream() as *mut c_void,
+                        ),
+                        "kv import",
+                    )?;
+                }
+                device.cuda_stream().synchronize()?;
+            }
+        }
         let raw = index_keys.squeeze(0)?.to_dtype(DType::F32)?.contiguous()?;
         copy_into(device, &raw, &mut self.index_keys)?;
         // SAFETY: `index_keys` holds `len` rows of `index_dim`; the
@@ -310,7 +419,31 @@ impl AttnCache {
             .to_dtype(dtype)?
             .contiguous()?
             .unsqueeze(0)?;
-        Ok((rows(&self.k)?, rows(&self.v)?, keys))
+        let (k, v) = match &self.kv {
+            KvStore::F16 { k, v } => (rows(k)?, rows(v)?),
+            KvStore::Q8 { k, v, ks, vs } => {
+                let values = |q: &CudaSlice<i8>, sc: &CudaSlice<u16>| -> Result<Tensor> {
+                    let out = device.alloc_zeros::<half::f16>(q.len())?;
+                    // SAFETY: `out` and `q` hold the same count, `sc` one
+                    // scale per 64 of them.
+                    unsafe {
+                        check(
+                            ffi::neuron_kv_q8_dequant(
+                                address(q) as *const i8,
+                                address(sc) as *const u16,
+                                address(&out) as *mut u16,
+                                q.len() as i64,
+                                device.cuda_stream().cu_stream() as *mut c_void,
+                            ),
+                            "kv export",
+                        )?;
+                    }
+                    rows(&out)
+                };
+                (values(k, ks)?, values(v, vs)?)
+            }
+        };
+        Ok((k, v, keys))
     }
 }
 
@@ -489,8 +622,7 @@ pub fn forward(
         let step = qsa_step as *const i32;
         check(
             ffi::neuron_qsa_kv_append(
-                address(&cache.k) as *mut u16,
-                address(&cache.v) as *mut u16,
+                &cache.kv(),
                 address(&cache.page_table) as *const i32,
                 step,
                 address(&sc.k) as *const f32,
@@ -585,8 +717,7 @@ pub fn forward(
         check(
             ffi::neuron_qsa_decode_attn(
                 address(&sc.q) as *const f32,
-                address(&cache.k) as *const u16,
-                address(&cache.v) as *const u16,
+                &cache.kv(),
                 address(&cache.page_table) as *const i32,
                 address(&sc.ids) as *const i32,
                 step,
@@ -646,6 +777,7 @@ pub fn shapes(cfg: &super::super::config::TextConfig, max_len: usize) -> Result<
         // SAFETY: a pure function of the compiled geometry.
         cap: unsafe { ffi::neuron_qsa_cap() } as usize,
         rope_delta: 0,
+        kv_int8: std::env::var("NEURON_KV_INT8").is_ok_and(|v| v == "1"),
     };
     ensure!(
         a.index_dim == 128
