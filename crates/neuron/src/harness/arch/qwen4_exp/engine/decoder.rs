@@ -650,10 +650,16 @@ impl NativeDecoder {
     }
 
     fn prefill_buffers(&self, cap: usize) -> Result<Prefill> {
+        // Expert slots the prompt path streams through. Each layer's MoE
+        // block queues the next layer's copies here (`PrefillMoe::prefetch`),
+        // so the ring should hold most of a layer's streamed experts: on a
+        // 5090 with a 7 GB tier and a peer card that is ~200, and 128 slots
+        // (~450 MB at UD-IQ4_XS's largest blob) recover nearly all of the
+        // overlap 192 do.
         let ring: usize = std::env::var("NEURON_PREFILL_RING")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(64);
+            .unwrap_or(128);
         let d = &self.device;
         Ok(Prefill {
             cap,
@@ -746,7 +752,8 @@ impl NativeDecoder {
                     "embedding into the streams",
                 )?;
             }
-            for i in 0..self.layers.len() {
+            let n_layers = self.layers.len();
+            for i in 0..n_layers {
                 if i == self.ple_layer {
                     let region = p.moe.idle_region();
                     self.ple
@@ -766,11 +773,17 @@ impl NativeDecoder {
                 .with_context(|| format!("layer {i} mixer"))?;
                 p.hc.read(&self.device, layer.moe.hc(), &s, r, t)?;
                 let experts = self.experts.prefill_layer(i)?;
+                let next = if i + 1 < n_layers {
+                    Some(self.experts.prefill_layer(i + 1)?)
+                } else {
+                    None
+                };
                 p.moe
                     .forward(
                         &self.device,
                         &layer.moe,
                         &experts,
+                        next.as_ref(),
                         &s,
                         &m,
                         p.hc.mixed(),

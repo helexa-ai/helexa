@@ -164,6 +164,10 @@ struct Ring {
     used: Vec<sys::CUevent>,
     /// The next slot to fill.
     next: usize,
+    /// Copies queued ahead of the layer that reads them (`prefetch`),
+    /// oldest first: `(layer, expert, slot)`. Slots are filled in order,
+    /// so these are always the most recently filled ones.
+    pending: std::collections::VecDeque<(usize, usize, usize)>,
 }
 
 fn driver_check(status: sys::CUresult, what: &str) -> Result<()> {
@@ -189,6 +193,7 @@ impl Ring {
             copied: Vec::with_capacity(slots),
             used: Vec::with_capacity(slots),
             next: 0,
+            pending: std::collections::VecDeque::with_capacity(slots),
         };
         // SAFETY: each call writes one new handle, owned by `ring` and
         // destroyed in its `Drop`, which runs whatever fails below.
@@ -256,6 +261,38 @@ impl Ring {
 
     fn address(&self, slot: usize) -> u64 {
         address(&self.slots) + (slot * self.slot_bytes) as u64
+    }
+
+    /// The slot queued ahead for expert `e` of `layer`, if any. Queued
+    /// copies before it that nothing will read (an expert the chunk did
+    /// not route to, or another layer's) are released on `main` as they
+    /// are passed.
+    fn take(&mut self, layer: usize, e: usize, main: sys::CUstream) -> Result<Option<usize>> {
+        while let Some(&(l, x, slot)) = self.pending.front() {
+            if l == layer && x == e {
+                self.pending.pop_front();
+                return Ok(Some(slot));
+            }
+            if l == layer && x > e {
+                return Ok(None);
+            }
+            self.pending.pop_front();
+            Self::record(self.used[slot], main)?;
+        }
+        Ok(None)
+    }
+
+    /// Whether a queued copy holds `slot`.
+    fn holds(&self, slot: usize) -> bool {
+        self.pending.iter().any(|&(_, _, s)| s == slot)
+    }
+
+    /// Releases every queued copy, read or not, after `main`'s work so far.
+    fn release_all(&mut self, main: sys::CUstream) -> Result<()> {
+        while let Some((_, _, slot)) = self.pending.pop_front() {
+            Self::record(self.used[slot], main)?;
+        }
+        Ok(())
     }
 }
 
@@ -398,6 +435,7 @@ impl PrefillMoe {
         device: &CudaDevice,
         w: &MoeWeights,
         experts: &PrefillLayer,
+        next: Option<&PrefillLayer>,
         s: &GdnShapes,
         m: &MoeShapes,
         x: u64,
@@ -586,9 +624,12 @@ impl PrefillMoe {
         // runs while the first copies land.
         self.shared_expert(device, w, s, m, x, t, stream)?;
 
-        // ---- routed experts, in id order, a batch per launch. A batch
-        // streams at most half the ring, so the next batch's copies run
-        // while this one computes. The peer's experts have no rows here.
+        // ---- routed experts, in id order, a batch per launch. Experts
+        // queued by the previous layer's `prefetch` are read where they
+        // landed; any other copy is made here, at most half the ring per
+        // batch, so the next batch's copies run while this one computes.
+        // The peer's experts have no rows here.
+        let layer = experts.layer;
         let per_batch_copies = (self.ring.len() / 2).max(1);
         let mut blobs: Vec<*const u8> = Vec::with_capacity(self.max_batch);
         let mut e = 0;
@@ -601,7 +642,9 @@ impl PrefillMoe {
             }
             blobs.clear();
             let e0 = e;
+            // The ring slots this batch reads, in the order they were filled.
             let mut filled = Vec::new();
+            let mut copies = 0;
             while e < m.experts && e - e0 < self.max_batch {
                 if !routed[e] || theirs[e] {
                     // Never read (the expert has no rows), but the
@@ -610,11 +653,27 @@ impl PrefillMoe {
                     blobs.push(self.ring.address(0) as *const u8);
                 } else if let Some(address) = experts.resident[e] {
                     blobs.push(address as *const u8);
+                } else if let Some(slot) = self.ring.take(layer, e, main)? {
+                    filled.push(slot);
+                    blobs.push(self.ring.address(slot) as *const u8);
                 } else {
-                    if filled.len() == per_batch_copies {
+                    // A new copy takes the next slot in fill order, which must
+                    // not be one this batch or a queued copy still holds.
+                    // Counting is not enough: a queued copy nothing read is
+                    // released out of order, so the next slot can be held
+                    // while others are free. (A queue that blocks the batch's
+                    // first expert cannot be read in order: give it up.)
+                    if e == e0 && self.ring.holds(self.ring.next) {
+                        self.ring.release_all(main)?;
+                    }
+                    if copies == per_batch_copies
+                        || filled.contains(&self.ring.next)
+                        || self.ring.holds(self.ring.next)
+                    {
                         break;
                     }
                     let slot = self.ring.fill(experts, e)?;
+                    copies += 1;
                     filled.push(slot);
                     blobs.push(self.ring.address(slot) as *const u8);
                 }
@@ -656,6 +715,12 @@ impl PrefillMoe {
                 Ring::record(self.ring.used[slot], main)?;
             }
         }
+        // Queued copies of this layer nothing read (experts the chunk did
+        // not route to).
+        self.ring.release_all(main)?;
+        if let Some(next) = next {
+            self.prefetch(next, rows, m)?;
+        }
 
         // SAFETY: as above.
         unsafe {
@@ -681,6 +746,33 @@ impl PrefillMoe {
                     ffi::neuron_peer_prefill_add(pp, bo as *mut f32, t as i64, stream),
                     "peer sums",
                 )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Queues copies of `next`'s experts ahead of its MoE block, so they
+    /// land while the rest of that layer runs instead of after its
+    /// routing is known: every expert this card would stream (neither in
+    /// the tier nor the peer's), in id order, as far as the ring holds.
+    /// Over a chunk of `rows` routed pairs this many, nearly every expert
+    /// is routed; for a short chunk the guess is poor and the copies are
+    /// left to the block itself. `NEURON_PREFILL_PREFETCH=0` turns it off.
+    fn prefetch(&mut self, next: &PrefillLayer, rows: usize, m: &MoeShapes) -> Result<()> {
+        static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("NEURON_PREFILL_PREFETCH").is_ok_and(|v| v == "0")
+        });
+        if *OFF || rows < 4 * m.experts || next.blob_bytes > self.ring.slot_bytes {
+            return Ok(());
+        }
+        for e in 0..m.experts {
+            if self.ring.pending.len() == self.ring.len() {
+                break;
+            }
+            let peer = next.peer.as_ref().is_some_and(|p| p.held[e]);
+            if next.resident[e].is_none() && !peer {
+                let slot = self.ring.fill(next, e)?;
+                self.ring.pending.push_back((next.layer, e, slot));
             }
         }
         Ok(())
