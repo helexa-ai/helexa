@@ -26,3 +26,5 @@ pub mod prefill_hc;
 pub mod prefill_moe;
 #[cfg(feature = "strata-kernels")]
 pub mod prefill_qsa;
+#[cfg(feature = "strata-kernels")]
+pub mod scratch;

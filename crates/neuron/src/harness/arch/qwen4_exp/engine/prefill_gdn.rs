@@ -15,15 +15,16 @@ use std::ffi::c_void;
 
 use anyhow::{Result, ensure};
 use candle_core::CudaDevice;
-use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr};
+use candle_core::cuda_backend::cudarc::driver::CudaSlice;
 
 use super::gdn::{GdnShapes, GdnState, GdnWeights};
 use super::prefill_hc::{ChunkHc, HcWeights, dequant_q8_0};
 use super::prefill_moe::{Elem, check, gemm, gemm_ld};
+use super::scratch::{Buf, Carve, DevAddr};
 use crate::cuda::strata as ffi;
 
-fn address<T>(slice: &CudaSlice<T>) -> u64 {
-    slice.device_ptr(slice.stream()).0
+fn address(buf: &impl DevAddr) -> u64 {
+    buf.dev_addr()
 }
 
 /// The heads Strata's prompt kernels are built for.
@@ -44,21 +45,22 @@ impl GdnWeights {
 /// Chunk-sized buffers, reused by every linear-attention layer.
 pub struct PrefillGdn {
     cap: usize,
-    qkv: CudaSlice<f32>,
-    z: CudaSlice<f32>,
+    qkv: Buf<f32>,
+    z: Buf<f32>,
     ab: CudaSlice<f32>,
     gate: CudaSlice<f32>,
     beta: CudaSlice<f32>,
-    h: CudaSlice<f32>,
-    y: CudaSlice<f32>,
-    y16: CudaSlice<u16>,
+    h: Buf<f32>,
+    y: Buf<f32>,
+    y16: Buf<u16>,
     /// One dequantized FP16 projection at a time.
-    wq: CudaSlice<u16>,
+    wq: Buf<u16>,
 }
 
 impl PrefillGdn {
-    /// Buffers for chunks of up to `cap` tokens.
-    pub fn new(device: &CudaDevice, s: &GdnShapes, cap: usize) -> Result<Self> {
+    /// Buffers for chunks of up to `cap` tokens; the large ones from
+    /// `shared`, which the full-attention layers' carve too.
+    pub fn new(device: &CudaDevice, s: &GdnShapes, cap: usize, shared: &mut Carve) -> Result<Self> {
         ensure!(
             (s.k_heads, s.v_heads) == (K_HEADS, V_HEADS),
             "the prompt kernels are built for {K_HEADS}/{V_HEADS} heads; this model has {s:?}"
@@ -66,15 +68,15 @@ impl PrefillGdn {
         let (c, v, n) = (s.channels(), s.value(), s.n_embd);
         Ok(Self {
             cap,
-            qkv: device.alloc_zeros(cap * c)?,
-            z: device.alloc_zeros(cap * v)?,
+            qkv: shared.take(cap * c)?,
+            z: shared.take(cap * v)?,
             ab: device.alloc_zeros(cap * 2 * s.v_heads)?,
             gate: device.alloc_zeros(cap * s.v_heads)?,
             beta: device.alloc_zeros(cap * s.v_heads)?,
-            h: device.alloc_zeros(cap * c)?,
-            y: device.alloc_zeros(cap * v)?,
-            y16: device.alloc_zeros(cap * v)?,
-            wq: device.alloc_zeros(n * c.max(v))?,
+            h: shared.take(cap * c)?,
+            y: shared.take(cap * v)?,
+            y16: shared.take(cap * v)?,
+            wq: shared.take(n * c.max(v))?,
         })
     }
 

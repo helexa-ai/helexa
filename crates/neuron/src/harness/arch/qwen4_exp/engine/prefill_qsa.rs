@@ -25,16 +25,17 @@ use std::ffi::c_void;
 
 use anyhow::{Result, ensure};
 use candle_core::CudaDevice;
-use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr};
+use candle_core::cuda_backend::cudarc::driver::CudaSlice;
 
 use super::attn::{AttnCache, AttnShapes, AttnWeights, INDEX_HEADS};
 use super::gdn::GdnShapes;
 use super::prefill_hc::{ChunkHc, HcWeights, dequant_q8_0};
 use super::prefill_moe::{Elem, check, gemm};
+use super::scratch::{Buf, Carve, DevAddr};
 use crate::cuda::strata as ffi;
 
-fn address<T>(slice: &CudaSlice<T>) -> u64 {
-    slice.device_ptr(slice.stream()).0
+fn address(buf: &impl DevAddr) -> u64 {
+    buf.dev_addr()
 }
 
 /// The geometry Strata's prompt attention is built for.
@@ -63,24 +64,31 @@ impl AttnWeights {
 /// Chunk-sized buffers, reused by every full-attention layer.
 pub struct PrefillQsa {
     cap: usize,
-    qf: CudaSlice<f32>,
-    kc: CudaSlice<f32>,
-    vc: CudaSlice<f32>,
-    q: CudaSlice<f32>,
+    qf: Buf<f32>,
+    kc: Buf<f32>,
+    vc: Buf<f32>,
+    q: Buf<f32>,
     idx_raw: CudaSlice<f32>,
     q_idx: CudaSlice<f32>,
     steps: CudaSlice<i32>,
     scores: CudaSlice<f32>,
     ids: CudaSlice<i32>,
-    attn: CudaSlice<f32>,
-    attn_h: CudaSlice<u16>,
+    attn: Buf<f32>,
+    attn_h: Buf<u16>,
     /// One dequantized FP16 projection at a time.
-    wq: CudaSlice<u16>,
+    wq: Buf<u16>,
 }
 
 impl PrefillQsa {
-    /// Buffers for chunks of up to `cap` tokens.
-    pub fn new(device: &CudaDevice, s: &GdnShapes, a: &AttnShapes, cap: usize) -> Result<Self> {
+    /// Buffers for chunks of up to `cap` tokens; the large ones from
+    /// `shared`, which the linear-attention layers' carve too.
+    pub fn new(
+        device: &CudaDevice,
+        s: &GdnShapes,
+        a: &AttnShapes,
+        cap: usize,
+        shared: &mut Carve,
+    ) -> Result<Self> {
         ensure!(
             (a.heads, a.kv_heads, a.head_dim, a.n_rot, a.index_dim)
                 == (HEADS, KV_HEADS, HEAD_DIM, N_ROT, INDEX_DIM),
@@ -91,18 +99,18 @@ impl PrefillQsa {
         let (qw, kvw) = (a.q_width(), a.kv_width());
         Ok(Self {
             cap,
-            qf: device.alloc_zeros(cap * 2 * qw)?,
-            kc: device.alloc_zeros(cap * kvw)?,
-            vc: device.alloc_zeros(cap * kvw)?,
-            q: device.alloc_zeros(cap * qw)?,
+            qf: shared.take(cap * 2 * qw)?,
+            kc: shared.take(cap * kvw)?,
+            vc: shared.take(cap * kvw)?,
+            q: shared.take(cap * qw)?,
             idx_raw: device.alloc_zeros(cap * a.index_dim)?,
             q_idx: device.alloc_zeros(cap * INDEX_HEADS * a.index_dim)?,
             steps: device.alloc_zeros(cap * STEP)?,
             scores: device.alloc_zeros(SELECT_BATCH.min(cap) * a.max_blocks())?,
             ids: device.alloc_zeros(cap * a.cap)?,
-            attn: device.alloc_zeros(cap * qw)?,
-            attn_h: device.alloc_zeros(cap * qw)?,
-            wq: device.alloc_zeros(n * 2 * qw)?,
+            attn: shared.take(cap * qw)?,
+            attn_h: shared.take(cap * qw)?,
+            wq: shared.take(n * 2 * qw)?,
         })
     }
 

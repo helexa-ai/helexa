@@ -23,6 +23,7 @@ use super::prefill_gdn::PrefillGdn;
 use super::prefill_hc::ChunkHc;
 use super::prefill_moe::PrefillMoe;
 use super::prefill_qsa::PrefillQsa;
+use super::scratch::Carve;
 use super::weights::{DeviceTensor, Gguf};
 use crate::cuda::strata as ffi;
 use crate::harness::arch::qwen4_exp::config::TextConfig;
@@ -66,6 +67,9 @@ struct Prefill {
     gdn: PrefillGdn,
     qsa: PrefillQsa,
     moe: PrefillMoe,
+    /// The region `gdn` and `qsa` carve their large buffers from: a
+    /// layer is one kind or the other, so they take turns with it.
+    _shared: CudaSlice<u8>,
     /// The chunk's residual, `[t][hc * n_embd]`.
     r: CudaSlice<f32>,
     ids: CudaSlice<i32>,
@@ -661,11 +665,20 @@ impl NativeDecoder {
             .and_then(|v| v.parse().ok())
             .unwrap_or(128);
         let d = &self.device;
+        // Measured by carving an empty region, then carved for real.
+        let shared_bytes = {
+            let (mut g, mut q) = (Carve::measure(), Carve::measure());
+            PrefillGdn::new(d, &self.s, cap, &mut g)?;
+            PrefillQsa::new(d, &self.s, &self.a, cap, &mut q)?;
+            g.used().max(q.used())
+        };
+        // SAFETY: the carved buffers are written before they are read.
+        let shared = unsafe { d.alloc::<u8>(shared_bytes)? };
         Ok(Prefill {
             cap,
             hc: ChunkHc::new(d, &self.s, cap)?,
-            gdn: PrefillGdn::new(d, &self.s, cap)?,
-            qsa: PrefillQsa::new(d, &self.s, &self.a, cap)?,
+            gdn: PrefillGdn::new(d, &self.s, cap, &mut Carve::over(&shared))?,
+            qsa: PrefillQsa::new(d, &self.s, &self.a, cap, &mut Carve::over(&shared))?,
             moe: PrefillMoe::new(
                 d,
                 &self.s,
@@ -674,6 +687,7 @@ impl NativeDecoder {
                 ring,
                 self.experts.max_blob_bytes(),
             )?,
+            _shared: shared,
             r: d.alloc_zeros::<f32>(cap * self.s.hc * self.s.n_embd)?,
             ids: d.alloc_zeros::<i32>(cap)?,
             emb: d.alloc_zeros::<f32>(cap * self.s.n_embd)?,

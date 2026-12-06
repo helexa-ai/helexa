@@ -779,8 +779,8 @@ impl Qwen4ExpForCausalLM {
     fn native_snapshot(&self, native: &NativeDecode) -> Result<KvCacheSnapshot> {
         use crate::harness::arch::snapshot::LayerKvSnapshot;
         let dec = &native.decoder;
-        let mut layers = Vec::with_capacity(self.layers.len());
-        for i in 0..self.layers.len() {
+        let mut layers = Vec::with_capacity(self.num_layers);
+        for i in 0..self.num_layers {
             layers.push(match dec.layer_is_linear(i) {
                 Some(true) => {
                     let (conv, rec) = dec.export_linear(i, self.dtype)?;
