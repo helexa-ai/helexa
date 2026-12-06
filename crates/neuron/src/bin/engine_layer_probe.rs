@@ -220,6 +220,7 @@ fn run_gdn_prefill(
 ) -> Result<()> {
     use neuron::harness::arch::qwen4_exp::engine::prefill_gdn::PrefillGdn;
     use neuron::harness::arch::qwen4_exp::engine::prefill_hc::ChunkHc;
+    use neuron::harness::arch::qwen4_exp::engine::scratch::Carve;
 
     let device = embed.device();
     let shapes = gdn::shapes(text)?;
@@ -261,7 +262,11 @@ fn run_gdn_prefill(
     gdn::configure();
     let gguf = Gguf::open(gguf_path, cuda)?;
     let weights = gdn::GdnWeights::load(&gguf, layer, &shapes)?;
-    let mut pf = PrefillGdn::new(cuda, &shapes, tokens)?;
+    let mut need = Carve::measure();
+    PrefillGdn::new(cuda, &shapes, tokens, &mut need)?;
+    // SAFETY: the carved buffers are written before they are read.
+    let region = unsafe { cuda.alloc::<u8>(need.used())? };
+    let mut pf = PrefillGdn::new(cuda, &shapes, tokens, &mut Carve::over(&region))?;
     let mut chunk_hc = ChunkHc::new(cuda, &shapes, tokens)?;
     let host: Vec<f32> = chunk.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
     // Once on a scratch state to warm cuBLAS, timed the second time.
@@ -734,6 +739,7 @@ fn run_qsa_prefill(
     use neuron::harness::arch::qwen4_exp::engine::attn;
     use neuron::harness::arch::qwen4_exp::engine::prefill_hc::ChunkHc;
     use neuron::harness::arch::qwen4_exp::engine::prefill_qsa::PrefillQsa;
+    use neuron::harness::arch::qwen4_exp::engine::scratch::Carve;
     use neuron::harness::arch::qwen4_exp::full_attn::Attention;
     use std::sync::Arc;
 
@@ -775,7 +781,11 @@ fn run_qsa_prefill(
     let gguf = Gguf::open(gguf_path, &cuda)?;
     let weights = attn::AttnWeights::load(&gguf, layer, &shapes, &ashapes)?;
     let mut cache = attn::AttnCache::new(&cuda, &ashapes)?;
-    let mut pf = PrefillQsa::new(&cuda, &shapes, &ashapes, chunk)?;
+    let mut need = Carve::measure();
+    PrefillQsa::new(&cuda, &shapes, &ashapes, chunk, &mut need)?;
+    // SAFETY: the carved buffers are written before they are read.
+    let region = unsafe { cuda.alloc::<u8>(need.used())? };
+    let mut pf = PrefillQsa::new(&cuda, &shapes, &ashapes, chunk, &mut Carve::over(&region))?;
     let mut chunk_hc = ChunkHc::new(&cuda, &shapes, chunk)?;
 
     let mut p0 = 0;
