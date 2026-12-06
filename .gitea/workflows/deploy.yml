@@ -267,6 +267,14 @@ jobs:
           # the 7 GB tier, against 3.8 s for that prompt; a 9 GB tier
           # peaked at 29.9 GB, too close to the card with the snapshots
           # service adds.
+          # The native engine is the only path (#430): candle's decoder
+          # layers and the weight copies only they read are released after
+          # load (3 GB of card 0), and the prompt buffers of the two
+          # attention kinds share one allocation (2 GB at 16k). That pays
+          # for 16,384-token chunks, so Strata's 16k prompt is read in one
+          # chunk: 2.48 -> 2.25 s TTFT on a private neuron at a 27.1 GB
+          # peak (27.6 GB before, with 8,192-token chunks). Replies stop at
+          # the engine's 32,768 cells rather than return to candle.
           # K/V is int8 with a scale per 64 values (#423): Strata's 16k
           # prompt 3.15 -> 2.67 s on a private neuron, decode unchanged,
           # 0.5 GB less at peak, and 20/20 on a ledger-retrieval probe at
@@ -296,7 +304,8 @@ jobs:
               NEURON_EXPERT_PEER_RESERVE_MB=4096
               NEURON_STRATA_DENSE=1
               STRATA_EXP_MODE=8
-              NEURON_PREFILL_CHUNK_TOKENS=8192
+              NEURON_PREFILL_CHUNK_TOKENS=16384
+              NEURON_NATIVE_ONLY=1
               NEURON_KV_INT8=1
               NEURON_CUDA_EVENT_TRACKING=0
           # benjy: the everyday class (Qwen3-8B) plus the cold-swap
