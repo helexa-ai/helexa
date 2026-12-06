@@ -630,6 +630,16 @@ impl LoadedHandle {
     }
 }
 
+/// The reply budget, cut so prompt and reply fit a model's hard
+/// sequence cap (#430): the reply then ends with `length` where the
+/// model's state would otherwise run out.
+fn cap_to_sequence(max_new: usize, prompt_len: usize, cap: Option<usize>) -> usize {
+    match cap {
+        Some(cap) => max_new.min(cap.saturating_sub(prompt_len)),
+        None => max_new,
+    }
+}
+
 /// Reference to one stored prefix snapshot (#11). CUDA loads keep the
 /// snapshot tensors in the device worker and hold only the opaque id
 /// here; CPU loads hold the snapshot itself (no context-affinity
@@ -1032,6 +1042,9 @@ pub struct LoadedModel {
     /// vision and non-streaming requests still serialize safely against
     /// the batch.
     pub engine: Option<super::engine::EngineHandle>,
+    /// The longest sequence, prompt and reply, the model can carry
+    /// (`ModelArch::sequence_cap`): generation is capped to fit.
+    pub sequence_cap: Option<usize>,
 }
 
 impl LoadedModel {
@@ -1294,6 +1307,17 @@ impl ModelArch {
     /// the clear-every-request path.
     pub fn supports_kv_snapshot(&self) -> bool {
         matches!(self, ModelArch::Qwen3_5Dense(_) | ModelArch::Qwen4Exp(_))
+    }
+
+    /// The longest sequence, prompt and reply together, the model can
+    /// carry, where it has a hard one: a qwen4_exp model whose native
+    /// engine is its only path (#430). `None` is unbounded here; the
+    /// context limit still applies.
+    pub fn sequence_cap(&self) -> Option<usize> {
+        match self {
+            ModelArch::Qwen4Exp(m) => m.sequence_cap(),
+            _ => None,
+        }
     }
 
     /// Capture the live cache state as a prefix snapshot. See
@@ -3552,7 +3576,11 @@ impl CandleHarness {
         // now carved out of it.
         let requested_output = request.effective_max_tokens().map(|t| t as usize);
         let cfg_output_reserve = self.context_limit_cfg.output_reserve_tokens;
-        let max_new = requested_output.unwrap_or(cfg_output_reserve);
+        let max_new = cap_to_sequence(
+            requested_output.unwrap_or(cfg_output_reserve),
+            prompt_tokens.len(),
+            loaded.sequence_cap,
+        );
 
         // Bound the think block so some of the caller's budget survives
         // for the answer (#223).
@@ -4260,6 +4288,7 @@ impl Harness for CandleHarness {
             vision_meta,
             snapshot_capable,
             context_profile,
+            sequence_cap,
         ) = if let Some(w) = &worker {
             // CUDA path: resolve, then load in the worker.
             if self.quant_selects_a_gguf(spec, &source_id).await? {
@@ -4280,6 +4309,7 @@ impl Harness for CandleHarness {
                     Some(handle),
                     VisionMeta::default(),
                     false,
+                    None,
                     None,
                 )
             } else {
@@ -4338,6 +4368,7 @@ impl Harness for CandleHarness {
                     meta,
                     load.supports_kv_snapshot,
                     context_profile,
+                    load.sequence_cap,
                 )
             }
         } else {
@@ -4348,6 +4379,7 @@ impl Harness for CandleHarness {
                 self.load_arch_dense(spec, &source_id, &device).await?
             };
             let snapshot_capable = arch.supports_kv_snapshot();
+            let sequence_cap = arch.sequence_cap();
             // CPU Qwen3.6 isn't a supported deployment target — the
             // 27B doesn't fit any reasonable CPU memory budget — so
             // we don't attempt to reach into the arch for vision
@@ -4360,6 +4392,7 @@ impl Harness for CandleHarness {
                 VisionMeta::default(),
                 snapshot_capable,
                 None,
+                sequence_cap,
             )
         };
 
@@ -4507,6 +4540,7 @@ impl Harness for CandleHarness {
             derived_input_cap: AtomicUsize::new(0),
             last_free_mb: AtomicU64::new(0),
             engine,
+            sequence_cap,
         });
         if loaded.prefix_cache.is_some() {
             tracing::info!(
@@ -8847,6 +8881,15 @@ fn unix_subsec_nanos() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// A reply is cut to what the cap leaves after the prompt (#430),
+    /// and only when there is a cap.
+    #[test]
+    fn the_reply_budget_fits_the_sequence_cap() {
+        assert_eq!(cap_to_sequence(8192, 30000, Some(32768)), 2768);
+        assert_eq!(cap_to_sequence(512, 30000, Some(32768)), 512);
+        assert_eq!(cap_to_sequence(512, 40000, Some(32768)), 0);
+        assert_eq!(cap_to_sequence(8192, 30000, None), 8192);
+    }
 
     /// A model may bound its own concurrency below the host's (#318).
     ///

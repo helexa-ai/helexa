@@ -38,6 +38,9 @@ pub struct DenseLoad {
     /// [`crate::harness::candle::ModelArch::supports_kv_snapshot`], as
     /// answered by the model that was actually built.
     pub supports_kv_snapshot: bool,
+    /// [`crate::harness::candle::ModelArch::sequence_cap`]: generation
+    /// stops there rather than running past what the model can hold.
+    pub sequence_cap: Option<usize>,
 }
 
 /// Opaque handle to a `TpLeaderModel` stored in the worker thread's

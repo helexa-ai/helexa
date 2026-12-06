@@ -175,10 +175,12 @@ pub(crate) fn run(device_index: u32, rx: Receiver<Job>, poisoned: Arc<AtomicBool
                     // Ask the model, once, while it is still in
                     // hand. See `DenseLoad`.
                     let supports_kv_snapshot = arch.supports_kv_snapshot();
+                    let sequence_cap = arch.sequence_cap();
                     let handle = insert_arch(&mut state, Box::new(arch));
                     DenseLoad {
                         handle,
                         supports_kv_snapshot,
+                        sequence_cap,
                     }
                 });
                 // As for `LoadGguf`. It matters more here: a dense
@@ -1634,6 +1636,17 @@ fn attach_native_decoder(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "native decode engine attached (#427)"
     );
+    // The engine as the only path (#430): candle's layers, and the
+    // weights only they read, are released.
+    if std::env::var("NEURON_NATIVE_ONLY").is_ok_and(|v| v == "1") {
+        model
+            .release_candle_layers()
+            .context("NEURON_NATIVE_ONLY")?;
+        tracing::info!(
+            max_len,
+            "candle's decoder layers released: the native engine is the only path (#430)"
+        );
+    }
     Ok(())
 }
 

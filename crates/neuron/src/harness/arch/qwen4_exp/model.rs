@@ -161,6 +161,9 @@ pub struct Qwen4ExpForCausalLM {
     /// forwards go through it after candle's prefill.
     #[cfg(feature = "strata-kernels")]
     native: Option<NativeDecode>,
+    /// How many decoder layers the model has, which `layers` stops
+    /// saying once they are released (#430).
+    num_layers: usize,
 }
 
 /// The native engine and whether it holds this sequence's state.
@@ -181,6 +184,10 @@ struct NativeDecode {
     images: bool,
     /// Cells the engine holds while active.
     len: usize,
+    /// candle's decoder layers are released (#430): the engine is the
+    /// only path, and whatever it cannot take is refused rather than
+    /// handed to candle.
+    only: bool,
 }
 
 /// The vision tower and the device it runs on, which need not be the
@@ -345,6 +352,7 @@ impl Qwen4ExpForCausalLM {
             vision: None,
             #[cfg(feature = "strata-kernels")]
             native: None,
+            num_layers: text.num_hidden_layers,
         })
     }
 
@@ -378,6 +386,7 @@ impl Qwen4ExpForCausalLM {
             return Ok(None);
         };
         let e = ngram.forward(&ids_to_i64(input_ids)?, &self.device, self.dtype)?;
+        self.need_layers("the PLE contribution")?;
         let hm = h.to_dtype(self.dtype)?;
         for layer in &mut self.layers {
             if let Some(out) = layer.ple_contribution(&hm, &e)? {
@@ -393,6 +402,7 @@ impl Qwen4ExpForCausalLM {
         if let Some(logits) = self.native_forward(input_ids, offset)? {
             return Ok(logits);
         }
+        self.need_layers("this forward")?;
         Ok(self.forward_inner(input_ids, offset)?.0)
     }
 
@@ -453,7 +463,66 @@ impl Qwen4ExpForCausalLM {
             prefill_chunk,
             images: std::env::var("NEURON_NATIVE_PREFILL_IMAGES").as_deref() == Ok("1"),
             len: 0,
+            only: false,
         });
+    }
+
+    /// Releases candle's decoder layers (#430), leaving the attached
+    /// engine as the only path: every prompt then takes the native
+    /// prefill, a prefix-cache restore goes straight into the engine,
+    /// and a sequence may not outgrow the engine's caches (the serving
+    /// path caps generation at [`Self::sequence_cap`]). What the engine
+    /// cannot take is refused rather than run on candle.
+    ///
+    /// The layers hold copies of weights the engine loads its own way:
+    /// the GDN projections re-laid as Q8_0, the hyper-connection mixes,
+    /// the routers and the PLE and indexer projections, 3-4 GB on the
+    /// shipped checkpoint. Shared tensors (the expert tier, the
+    /// embedding and the head) stay alive through the engine's own
+    /// references.
+    ///
+    /// Needs the native prefill on, and its image prompts too when a
+    /// vision tower is attached.
+    #[cfg(feature = "strata-kernels")]
+    pub fn release_candle_layers(&mut self) -> Result<()> {
+        let native = self
+            .native
+            .as_mut()
+            .context("no native engine to hand the model to")?;
+        ensure!(
+            native.prefill_chunk.is_some(),
+            "candle's layers prefill every prompt while the native prefill is off"
+        );
+        ensure!(
+            self.vision.is_none() || native.images,
+            "candle's layers prefill image prompts while the native prefill \
+             does not take them"
+        );
+        native.only = true;
+        native.active = false;
+        self.layers = Vec::new();
+        Ok(())
+    }
+
+    /// The longest sequence this model can carry, prompt and reply
+    /// together, when it has one: the engine's caches once candle's
+    /// layers are released (#430).
+    pub fn sequence_cap(&self) -> Option<usize> {
+        #[cfg(feature = "strata-kernels")]
+        if let Some(native) = self.native.as_ref().filter(|n| n.only) {
+            return Some(native.decoder.max_len());
+        }
+        None
+    }
+
+    /// Refuses work that needs candle's layers once they are released.
+    fn need_layers(&self, what: &str) -> Result<()> {
+        ensure!(
+            self.layers.len() == self.num_layers,
+            "{what} runs on candle's decoder layers, which were released for \
+             the native engine (NEURON_NATIVE_ONLY)"
+        );
+        Ok(())
     }
 
     /// Turns image prompts on the native prefill (#428) on or off; they
@@ -517,6 +586,13 @@ impl Qwen4ExpForCausalLM {
                 .native_prefill(native, input_ids, offset, chunk)
                 .map(Some);
         }
+        ensure!(
+            !native.only || (batch == 1 && seq_len == 1),
+            "the native engine takes a batch of one, a text prompt of at most \
+             {} positions or one decode token; this forward is {batch}x{seq_len} \
+             at {offset}",
+            native.decoder.max_len()
+        );
         if batch != 1 || seq_len != 1 {
             ensure!(
                 !native.active,
@@ -528,6 +604,11 @@ impl Qwen4ExpForCausalLM {
         // Past the engine's attention caches, candle carries the
         // sequence: the engine hands it back, or never takes it.
         let dec = &mut native.decoder;
+        ensure!(
+            !native.only || offset < dec.max_len(),
+            "position {offset} is past the native engine's {} cells",
+            dec.max_len()
+        );
         if offset >= dec.max_len() {
             if native.active {
                 self.hand_back(dec, offset)?;
@@ -549,6 +630,10 @@ impl Qwen4ExpForCausalLM {
             return Ok(None);
         }
         if !native.active {
+            ensure!(
+                !native.only || offset == 0,
+                "the native engine holds no sequence to decode at {offset}"
+            );
             self.hand_over(dec, offset)?;
             native.active = true;
         }
@@ -579,6 +664,10 @@ impl Qwen4ExpForCausalLM {
             if offset == 0 {
                 dec.reset()?;
             } else {
+                ensure!(
+                    !native.only,
+                    "the native engine holds no sequence to extend at {offset}"
+                );
                 self.hand_over(dec, offset)?;
             }
             native.active = true;
@@ -722,6 +811,80 @@ impl Qwen4ExpForCausalLM {
             rope_delta: 0,
             ple,
         })
+    }
+
+    /// A snapshot's state, straight into the engine (#430): what
+    /// [`Self::hand_over`] does from candle's layers after a candle
+    /// restore, without them.
+    #[cfg(feature = "strata-kernels")]
+    fn restore_native(&mut self, native: &mut NativeDecode, snap: &KvCacheSnapshot) -> Result<()> {
+        use crate::harness::arch::snapshot::LayerKvSnapshot;
+        if snap.ple.is_some() != self.ngram.is_some() {
+            anyhow::bail!("the snapshot's PLE state does not match the model's PLE layer");
+        }
+        let dec = &mut native.decoder;
+        dec.reset()?;
+        dec.set_rope_delta(0)?;
+        let mut len = None;
+        for (i, layer) in snap.layers.iter().enumerate() {
+            let linear = dec
+                .layer_is_linear(i)
+                .with_context(|| format!("the engine has no layer {i}"))?;
+            match (layer, linear) {
+                (
+                    LayerKvSnapshot::Linear {
+                        conv_state: Some(conv),
+                        recurrent_state: Some(rec),
+                    },
+                    true,
+                ) => dec.import_linear(i, conv, rec)?,
+                (
+                    LayerKvSnapshot::FullSparse {
+                        kv: Some((k, v)),
+                        indexer_keys: Some(keys),
+                    },
+                    false,
+                ) => {
+                    let n = k.dim(2)?;
+                    ensure!(
+                        *len.get_or_insert(n) == n,
+                        "layer {i} caches {n} positions, another layer {}",
+                        len.unwrap_or(0)
+                    );
+                    ensure!(
+                        n <= dec.max_len(),
+                        "a snapshot of {n} positions, past the engine's {} cells",
+                        dec.max_len()
+                    );
+                    dec.import_full(i, k, v, keys)?;
+                }
+                (
+                    LayerKvSnapshot::Linear {
+                        conv_state: None,
+                        recurrent_state: None,
+                    },
+                    true,
+                )
+                | (
+                    LayerKvSnapshot::FullSparse {
+                        kv: None,
+                        indexer_keys: None,
+                    },
+                    false,
+                ) => {}
+                _ => anyhow::bail!("layer {i}'s snapshot does not match the engine's layer"),
+            }
+        }
+        let ple = snap.ple.as_ref();
+        dec.import_ple(ple.and_then(|p| p.conv_state.as_ref()))?;
+        if let (Some(ngram), Some(ple)) = (&mut self.ngram, ple) {
+            ngram.restore(&ple.carried_ids);
+        }
+        self.mrope = None;
+        self.rope_delta = 0;
+        native.len = len.unwrap_or(0);
+        native.active = native.len > 0;
+        Ok(())
     }
 
     /// Returns the engine's state at `offset` positions to candle's layers.
@@ -1051,6 +1214,7 @@ impl Qwen4ExpForCausalLM {
         offset: usize,
         images: Option<(&Tensor, Option<ImageSplice<'_>>)>,
     ) -> Result<(Tensor, Tensor)> {
+        self.need_layers("a candle forward")?;
         let (batch, seq_len) = input_ids.dims2()?;
 
         // Four identical streams — the residual this architecture
@@ -1145,6 +1309,10 @@ impl Qwen4ExpForCausalLM {
                 .native_snapshot(native)
                 .map_err(|e| candle_core::Error::Msg(format!("native snapshot: {e:#}")));
         }
+        #[cfg(feature = "strata-kernels")]
+        if self.native.as_ref().is_some_and(|n| n.only) {
+            candle_core::bail!("the native engine holds no sequence to snapshot");
+        }
         // A sequence with an image needs its M-RoPE record to resume,
         // which a snapshot does not carry; image requests bypass the
         // prefix cache, and this keeps it that way.
@@ -1177,18 +1345,30 @@ impl Qwen4ExpForCausalLM {
     /// Replace the live state from a snapshot. The snapshot stays valid
     /// for further restores.
     pub fn restore_kv_cache(&mut self, snap: &KvCacheSnapshot) -> candle_core::Result<()> {
-        // Candle's state is the sequence's again; the engine takes it
-        // over at the next decode.
-        #[cfg(feature = "strata-kernels")]
-        if let Some(native) = &mut self.native {
-            native.active = false;
-        }
-        if snap.layers.len() != self.layers.len() {
+        if snap.layers.len() != self.num_layers {
             candle_core::bail!(
                 "restore_kv_cache: snapshot has {} layers, model has {}",
                 snap.layers.len(),
-                self.layers.len()
+                self.num_layers
             );
+        }
+        // Without candle's layers the snapshot goes straight into the
+        // engine; with them, candle's state is the sequence's again and
+        // the engine takes it over at the next forward.
+        #[cfg(feature = "strata-kernels")]
+        if let Some(mut native) = self.native.take() {
+            let only = native.only;
+            native.active = false;
+            let out = if only {
+                self.restore_native(&mut native, snap)
+                    .map_err(|e| candle_core::Error::Msg(format!("native restore: {e:#}")))
+            } else {
+                Ok(())
+            };
+            self.native = Some(native);
+            if only {
+                return out;
+            }
         }
         // A snapshot from a model whose PLE layer sits elsewhere would
         // otherwise restore the conv context onto the wrong layer and
