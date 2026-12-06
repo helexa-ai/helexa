@@ -590,14 +590,15 @@ unsafe extern "C" {
         gu_type: i32,
         d_type: i32,
     ) -> *mut c_void;
-    /// Queues the peer's share of `layer` for `t` tokens (`x`, `ids`, `w`
+    /// Queues the peer's share of `layer` for `t` tokens (`xa`, the rows in
+    /// the int8 form `neuron_prefill_quantize_act` writes, and `ids`, `w`,
     /// on the primary, ready on `stream`): the routed experts it holds,
     /// summed per token. `routed` is one host byte per expert.
     #[allow(clippy::too_many_arguments)]
     pub fn neuron_peer_prefill_launch(
         handle: *mut c_void,
         layer: i32,
-        x: *const f32,
+        xa: *const c_void,
         ids: *const i32,
         w: *const f32,
         t: i64,

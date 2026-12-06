@@ -13,7 +13,7 @@
 //!   batch ahead of the launches that read them.
 //! - With a peer card (`NEURON_EXPERT_PEER_DEVICE`), the routed experts it
 //!   holds are computed there, on the same fused kernels: the chunk's rows
-//!   go to it through pinned host memory, and one weighted sum per token
+//!   go to it through pinned host memory in the kernels' int8 form, and one weighted sum per token
 //!   comes back to be added after the combine (after Strata's second-GPU
 //!   prompt path). This card groups and combines over the routing with
 //!   those pairs masked out (no rows, weight 0), so its batches run past
@@ -594,7 +594,7 @@ impl PrefillMoe {
         }
         if let Some(pp) = peer {
             let routed_bytes: Vec<u8> = routed.iter().map(|&b| u8::from(b)).collect();
-            // SAFETY: `x` holds `t` rows, `ids` and `w` `t * k` entries on
+            // SAFETY: `xa` holds `t` quantized rows, `ids` and `w` `t * k` entries on
             // this device, ready on `stream`; `routed_bytes` one byte per
             // expert; `t <= cap`, the peer's buffers' size.
             unsafe {
@@ -602,7 +602,7 @@ impl PrefillMoe {
                     ffi::neuron_peer_prefill_launch(
                         pp,
                         experts.layer as i32,
-                        x as *const f32,
+                        address(&self.xa) as *const c_void,
                         address(&self.ids) as *const i32,
                         address(&self.w) as *const f32,
                         t as i64,

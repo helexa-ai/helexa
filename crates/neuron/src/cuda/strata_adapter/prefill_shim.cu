@@ -121,19 +121,9 @@ __global__ void mask_theirs_kernel(const int32_t* __restrict__ ids, const float*
     w_m[i] = peer ? 0.f : w[i];
 }
 
-// FP16 rows to FP32 and back: the activations cross the host in FP16,
-// read where they land through mapped memory (a copy-engine upload would
-// queue behind the expert blobs already on the card's copy engine).
-__global__ void f32_to_f16_kernel(__half* __restrict__ dst, const float* __restrict__ src, int64_t n) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = __float2half(src[i]);
-}
-
-__global__ void f16_to_f32_kernel(float* __restrict__ dst, const __half* __restrict__ src, int64_t n) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = __half2float(src[i]);
-}
-
+// The peer's sums, read where they land through mapped memory: a
+// copy-engine upload to the primary would queue behind the expert blobs
+// its copy engine is streaming.
 __global__ void add_rows_kernel(float* __restrict__ dst, const __half* __restrict__ src, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] += __half2float(src[i]);
@@ -147,21 +137,22 @@ struct PeerPrefill {
     int64_t cap = 0, n = 0, n_ff = 0;
     int k = 0, n_expert = 0;
     // on the peer
-    float *x = nullptr, *w = nullptr, *dm = nullptr;
+    float *w = nullptr, *dm = nullptr;
     __half* sum = nullptr;
     int32_t *ids = nullptr, *slot = nullptr, *src = nullptr;
     void *xa = nullptr, *group = nullptr, *ha = nullptr;
     cudaStream_t stream = nullptr;
     cudaEvent_t done = nullptr;  // on the peer: its sums are in host memory
-    // on the primary: the chunk's rows in FP16, and the stream that copies
-    // them out beside the compute stream
-    __half* x16 = nullptr;
+    // on the primary: the stream that copies the chunk's rows out beside
+    // the compute stream
     cudaStream_t out = nullptr;
-    cudaEvent_t ready = nullptr;  // the compute stream has the rows in x16
+    cudaEvent_t ready = nullptr;  // the compute stream has the rows quantized
     cudaEvent_t in = nullptr;     // the chunk's rows are in host memory
-    // pinned host memory, the FP16 rows and sums mapped: each card reads
-    // the other's through the mapping
-    __half *h_x16 = nullptr, *h_sum = nullptr;
+    // pinned host memory: the rows in the kernels' int8 form (uploaded by
+    // the peer's own copy engine, which streams nothing else), and the
+    // sums, mapped, which the primary reads where they land
+    uint8_t* h_xa = nullptr;
+    __half* h_sum = nullptr;
     float* h_w = nullptr;
     int32_t* h_ids = nullptr;
 };
@@ -171,19 +162,18 @@ void close_peer_prefill(PeerPrefill* p) {
         cudaStreamSynchronize(p->out);
         cudaStreamDestroy(p->out);
     }
-    if (p->x16) cudaFree(p->x16);
     if (p->ready) cudaEventDestroy(p->ready);
     if (p->in) cudaEventDestroy(p->in);
     if (p->dev >= 0) {
         PrefillDeviceScope scope(p->dev);
         if (p->stream) cudaStreamSynchronize(p->stream);
-        void* bufs[] = {p->x, p->w, p->dm, p->sum, p->ids, p->slot, p->src, p->xa, p->group, p->ha};
+        void* bufs[] = {p->w, p->dm, p->sum, p->ids, p->slot, p->src, p->xa, p->group, p->ha};
         for (void* b : bufs)
             if (b) cudaFree(b);
         if (p->done) cudaEventDestroy(p->done);
         if (p->stream) cudaStreamDestroy(p->stream);
     }
-    void* hosts[] = {p->h_x16, p->h_w, p->h_sum, p->h_ids};
+    void* hosts[] = {p->h_xa, p->h_w, p->h_sum, p->h_ids};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
     cudaGetLastError();
@@ -447,12 +437,10 @@ void* neuron_peer_prefill_open(void* peer, int64_t cap, int k, int64_t n, int64_
     bool ok = cudaEventCreateWithFlags(&p->in, cudaEventDisableTiming) == cudaSuccess;
     ok = ok && cudaEventCreateWithFlags(&p->ready, cudaEventDisableTiming) == cudaSuccess;
     ok = ok && cudaStreamCreateWithFlags(&p->out, cudaStreamNonBlocking) == cudaSuccess;
-    ok = ok && cudaMalloc(&p->x16, (size_t) cap * n * 2) == cudaSuccess;
     p->dev = neuron_peer_device(peer);
     {
         PrefillDeviceScope scope(p->dev);
         ok = ok && fused::native_supported(gu_type, d_type);
-        ok = ok && cudaMalloc(&p->x, (size_t) cap * n * 4) == cudaSuccess;
         ok = ok && cudaMalloc(&p->w, (size_t) rows * 4) == cudaSuccess;
         ok = ok && cudaMalloc(&p->ids, (size_t) rows * 4) == cudaSuccess;
         ok = ok && cudaMalloc(&p->slot, (size_t) rows * 4) == cudaSuccess;
@@ -465,10 +453,10 @@ void* neuron_peer_prefill_open(void* peer, int64_t cap, int k, int64_t n, int64_
         ok = ok && cudaStreamCreateWithFlags(&p->stream, cudaStreamNonBlocking) == cudaSuccess;
         ok = ok && cudaEventCreateWithFlags(&p->done, cudaEventDisableTiming) == cudaSuccess;
     }
-    // Mapped and portable: under unified addressing the host pointer is
-    // the device pointer on both cards.
+    // Portable, and the sums also mapped: under unified addressing their
+    // host pointer is the device pointer on both cards.
     const unsigned flags = cudaHostAllocPortable, mapped = flags | cudaHostAllocMapped;
-    ok = ok && cudaHostAlloc((void**) &p->h_x16, (size_t) cap * n * 2, mapped) == cudaSuccess;
+    ok = ok && cudaHostAlloc((void**) &p->h_xa, fused::act_bytes(cap, n), flags) == cudaSuccess;
     ok = ok && cudaHostAlloc((void**) &p->h_w, (size_t) rows * 4, flags) == cudaSuccess;
     ok = ok && cudaHostAlloc((void**) &p->h_ids, (size_t) rows * 4, flags) == cudaSuccess;
     ok = ok && cudaHostAlloc((void**) &p->h_sum, (size_t) cap * n * 2, mapped) == cudaSuccess;
@@ -479,13 +467,14 @@ void* neuron_peer_prefill_open(void* peer, int64_t cap, int k, int64_t n, int64_
     return p;
 }
 
-/// Queues the peer's share of `layer` for `t` tokens: `x` (t x n f32),
-/// `ids` and `w` (t x k) on the primary, ready on `stream`. `routed[e]`
+/// Queues the peer's share of `layer` for `t` tokens: `xa` (the t rows in
+/// the kernels' int8 form, `neuron_prefill_quantize_act`), `ids` and `w`
+/// (t x k) on the primary, ready on `stream`. `routed[e]`
 /// (host, one byte per expert) says whether the chunk routes to expert
 /// e; the peer computes the routed experts it holds, and leaves one sum
 /// row per token for `neuron_peer_prefill_add`. The geometry is the
 /// layer's, as for `neuron_prefill_experts`.
-int neuron_peer_prefill_launch(void* handle, int layer, const float* x, const int32_t* ids, const float* w, int64_t t,
+int neuron_peer_prefill_launch(void* handle, int layer, const void* xa, const int32_t* ids, const float* w, int64_t t,
                                const uint8_t* routed, int gu_type, int d_type, size_t gu_row, size_t d_row,
                                size_t up_off, size_t down_off, void* stream) {
     auto* p = static_cast<PeerPrefill*>(handle);
@@ -501,24 +490,23 @@ int neuron_peer_prefill_launch(void* handle, int layer, const float* x, const in
     }
     return guarded([&] {
         const int64_t rows = t * p->k, n = p->n;
+        const size_t xa_bytes = fused::act_bytes(t, n);
         // The copies out run on their own stream, so this card's own
         // experts start at once. Nothing here is rewritten before the
         // add, which waits for the peer, which waits for these.
         auto s0 = static_cast<cudaStream_t>(stream);
-        f32_to_f16_kernel<<<blocks_for(t * n), 256, 0, s0>>>(p->x16, x, t * n);
         cudaEventRecord(p->ready, s0);
         cudaStreamWaitEvent(p->out, p->ready, 0);
-        cudaMemcpyAsync(p->h_x16, p->x16, (size_t) t * n * 2, cudaMemcpyDeviceToHost, p->out);
+        cudaMemcpyAsync(p->h_xa, xa, xa_bytes, cudaMemcpyDeviceToHost, p->out);
         cudaMemcpyAsync(p->h_ids, ids, (size_t) rows * 4, cudaMemcpyDeviceToHost, p->out);
         cudaMemcpyAsync(p->h_w, w, (size_t) rows * 4, cudaMemcpyDeviceToHost, p->out);
         cudaEventRecord(p->in, p->out);
         PrefillDeviceScope scope(p->dev);
         cudaStream_t s = p->stream;
         cudaStreamWaitEvent(s, p->in, 0);
-        f16_to_f32_kernel<<<blocks_for(t * n), 256, 0, s>>>(p->x, p->h_x16, t * n);
+        cudaMemcpyAsync(p->xa, p->h_xa, xa_bytes, cudaMemcpyHostToDevice, s);
         cudaMemcpyAsync(p->ids, p->h_ids, (size_t) rows * 4, cudaMemcpyHostToDevice, s);
         cudaMemcpyAsync(p->w, p->h_w, (size_t) rows * 4, cudaMemcpyHostToDevice, s);
-        fused::quantize_act_native(p->x, t, n, p->xa, s);
         const int ne = p->n_expert;
         keep_held_kernel<<<blocks_for(rows), 256, 0, s>>>(p->ids, row_d, rows, ne);
         fused::group(p->ids, rows, p->k, ne, p->group, p->slot, p->src, s);
