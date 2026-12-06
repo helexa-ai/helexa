@@ -619,16 +619,17 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
     pub fn neuron_peer_prefill_close(handle: *mut c_void);
-    /// Zeroes row `slot[i]` of `dm` (`n` floats) for each of the `rows`
-    /// pairs whose expert `ids[i]` is marked in `theirs` (one device byte
-    /// per expert).
-    pub fn neuron_prefill_zero_slots(
+    /// `ids_m`, `w_m`: the `rows` pairs of `ids`, `w` with each pair whose
+    /// expert is marked in `theirs` (one device byte per expert) moved out
+    /// of range and weighted 0.
+    pub fn neuron_prefill_mask_theirs(
         ids: *const i32,
+        w: *const f32,
         theirs: *const u8,
-        slot: *const i32,
-        dm: *mut f32,
-        rows: i32,
-        n: i64,
+        ids_m: *mut i32,
+        w_m: *mut f32,
+        rows: i64,
+        n_expert: i32,
         stream: *mut c_void,
     ) -> i32;
     pub fn neuron_prefill_dequant_q8_0_f16(

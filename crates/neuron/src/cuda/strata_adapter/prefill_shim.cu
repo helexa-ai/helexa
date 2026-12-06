@@ -78,21 +78,47 @@ struct PrefillDeviceScope {
     ~PrefillDeviceScope() { cudaSetDevice(saved); }
 };
 
-// sum[t] = sum over the token's pairs j whose expert the peer holds of
+// sum[t] = sum over the token's pairs j the peer kept (an expert id below
+// n_expert; `keep_held_kernel` moved the others out of range) of
 // w[t, j] * dm[slot[t, j]]: the peer's part of the MoE output, one row per
 // token, in FP16 for the trip back (Strata's sums mode sends FP16 too).
 __global__ void peer_sum_kernel(__half* __restrict__ sum, const float* __restrict__ dm, const int32_t* __restrict__ ids,
-                                const float* __restrict__ w, const int32_t* __restrict__ slot,
-                                const unsigned long long* __restrict__ row, int k, int64_t n) {
+                                const float* __restrict__ w, const int32_t* __restrict__ slot, int n_expert, int k,
+                                int64_t n) {
     const int64_t t = blockIdx.x;
     for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
         float acc = 0.f;
         for (int j = 0; j < k; ++j) {
             const int64_t pair = t * k + j;
-            if (row[ids[pair]] != 0ull) acc += w[pair] * dm[(int64_t) slot[pair] * n + i];
+            if ((unsigned) ids[pair] < (unsigned) n_expert) acc += w[pair] * dm[(int64_t) slot[pair] * n + i];
         }
         sum[t * n + i] = __float2half(acc);
     }
+}
+
+// The peer keeps the pairs of the experts it holds: every other pair's id
+// goes out of range, which the grouping skips (no rows, no tiles), so one
+// batch can span experts the peer does not hold.
+__global__ void keep_held_kernel(int32_t* __restrict__ ids, const unsigned long long* __restrict__ row, int64_t n,
+                                 int n_expert) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int e = ids[i];
+    if ((unsigned) e >= (unsigned) n_expert || row[e] == 0ull) ids[i] = n_expert;
+}
+
+// The primary's view of the routing without the peer's pairs: their ids
+// out of range (the grouping gives them no rows and slot 0) and their
+// weights 0 (so the combine adds nothing for them).
+__global__ void mask_theirs_kernel(const int32_t* __restrict__ ids, const float* __restrict__ w,
+                                   const unsigned char* __restrict__ theirs, int32_t* __restrict__ ids_m,
+                                   float* __restrict__ w_m, int64_t n, int n_expert) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int e = ids[i];
+    const bool peer = (unsigned) e < (unsigned) n_expert && theirs[e] != 0;
+    ids_m[i] = peer ? n_expert : e;
+    w_m[i] = peer ? 0.f : w[i];
 }
 
 // FP16 rows to FP32 and back: the activations cross the host in FP16,
@@ -114,16 +140,6 @@ __global__ void add_rows_kernel(float* __restrict__ dst, const __half* __restric
 }
 
 unsigned blocks_for(int64_t n) { return (unsigned) ((n + 255) / 256); }
-
-// Zeroes row slot[i] of dm for every pair i whose expert the peer holds.
-__global__ void zero_slots_kernel(float* __restrict__ dm, const int32_t* __restrict__ ids,
-                                  const unsigned char* __restrict__ theirs, const int32_t* __restrict__ slot,
-                                  int64_t n) {
-    const int i = blockIdx.x;
-    if (theirs[ids[i]] == 0) return;
-    float* at = dm + (int64_t) slot[i] * n;
-    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) at[i] = 0.f;
-}
 
 struct PeerPrefill {
     void* peer = nullptr;
@@ -503,27 +519,29 @@ int neuron_peer_prefill_launch(void* handle, int layer, const float* x, const in
         cudaMemcpyAsync(p->ids, p->h_ids, (size_t) rows * 4, cudaMemcpyHostToDevice, s);
         cudaMemcpyAsync(p->w, p->h_w, (size_t) rows * 4, cudaMemcpyHostToDevice, s);
         fused::quantize_act_native(p->x, t, n, p->xa, s);
-        fused::group(p->ids, rows, p->k, p->n_expert, p->group, p->slot, p->src, s);
+        const int ne = p->n_expert;
+        keep_held_kernel<<<blocks_for(rows), 256, 0, s>>>(p->ids, row_d, rows, ne);
+        fused::group(p->ids, rows, p->k, ne, p->group, p->slot, p->src, s);
         const fused::NativeGeom g{gu_type, d_type, gu_row, d_row, up_off, down_off};
         fused::want_dm_f16(false);
-        // A batch runs every expert of its range that has rows, so a range
-        // stops before any routed expert the peer does not hold; experts
-        // without rows take any device pointer, never read.
-        const int ne = p->n_expert;
-        int e = 0;
-        while (e < ne) {
-            while (e < ne && !(routed[e] && row[e] != 0ull)) ++e;
-            if (e == ne) break;
-            fused::Batch b;
-            b.e0 = e;
-            while (e < ne && e - b.e0 < fused::kMaxBatch && !(routed[e] && row[e] == 0ull)) {
-                b.blob[e - b.e0] = row[e] != 0ull ? (const uint8_t*) row[e] : (const uint8_t*) p->dm;
-                ++e;
+        // Only the held experts have rows, so batches run over consecutive
+        // ids from the first held routed expert to the last; an expert
+        // without rows takes any device pointer, never read.
+        int first = ne, last = -1;
+        for (int e = 0; e < ne; ++e)
+            if (routed[e] && row[e] != 0ull) {
+                first = first < e ? first : e;
+                last = e;
             }
-            b.e1 = e;
+        for (int e0 = first; e0 <= last; e0 += fused::kMaxBatch) {
+            fused::Batch b;
+            b.e0 = e0;
+            b.e1 = e0 + fused::kMaxBatch < last + 1 ? e0 + fused::kMaxBatch : last + 1;
+            for (int e = b.e0; e < b.e1; ++e)
+                b.blob[e - b.e0] = row[e] != 0ull ? (const uint8_t*) row[e] : (const uint8_t*) p->dm;
             fused::experts_native(b, g, ne, rows, p->group, p->xa, p->src, p->ha, p->dm, s);
         }
-        peer_sum_kernel<<<(unsigned) t, 256, 0, s>>>(p->sum, p->dm, p->ids, p->w, p->slot, row_d, p->k, n);
+        peer_sum_kernel<<<(unsigned) t, 256, 0, s>>>(p->sum, p->dm, p->ids, p->w, p->slot, ne, p->k, n);
         cudaMemcpyAsync(p->h_sum, p->sum, (size_t) t * n * 2, cudaMemcpyDeviceToHost, s);
         cudaEventRecord(p->done, s);
     });
@@ -545,13 +563,16 @@ int neuron_peer_prefill_add(void* handle, float* bo, int64_t t, void* stream) {
     });
 }
 
-/// Zeroes the rows of `dm` the peer computes, so the combine reads 0
-/// there: row `slot[i]` of each of the `rows` pairs whose expert
-/// `ids[i]` is marked in `theirs` (one device byte per expert).
-int neuron_prefill_zero_slots(const int32_t* ids, const uint8_t* theirs, const int32_t* slot, float* dm, int rows,
-                              int64_t n, void* stream) {
+/// The routing of `rows` pairs without the peer's: `ids_m` and `w_m` are
+/// `ids` and `w` with every pair whose expert is marked in `theirs` (one
+/// device byte per expert) moved out of range and weighted 0. Group and
+/// combine over them, and this card's batches can span the peer's experts.
+int neuron_prefill_mask_theirs(const int32_t* ids, const float* w, const uint8_t* theirs, int32_t* ids_m, float* w_m,
+                               int64_t rows, int n_expert, void* stream) {
     return guarded([&] {
-        if (rows > 0) zero_slots_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(dm, ids, theirs, slot, n);
+        if (rows > 0)
+            mask_theirs_kernel<<<blocks_for(rows), 256, 0, (cudaStream_t) stream>>>(ids, w, theirs, ids_m, w_m, rows,
+                                                                                   n_expert);
     });
 }
 

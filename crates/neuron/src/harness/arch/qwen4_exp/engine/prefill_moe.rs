@@ -15,8 +15,9 @@
 //!   holds are computed there, on the same fused kernels: the chunk's rows
 //!   go to it through pinned host memory, and one weighted sum per token
 //!   comes back to be added after the combine (after Strata's second-GPU
-//!   prompt path). This card zeroes those pairs' rows and never copies
-//!   their experts.
+//!   prompt path). This card groups and combines over the routing with
+//!   those pairs masked out (no rows, weight 0), so its batches run past
+//!   the peer's experts, and never copies them.
 //! - The shared expert's Q8_0 projections are dequantized to FP16 once
 //!   per chunk and multiplied on the FP16 tensor cores.
 //!
@@ -291,6 +292,9 @@ pub struct PrefillMoe {
     logits: CudaSlice<f32>,
     ids: CudaSlice<i32>,
     w: CudaSlice<f32>,
+    /// `ids` and `w` without the peer's pairs (out of range, weight 0).
+    ids_m: CudaSlice<i32>,
+    w_m: CudaSlice<f32>,
     xa: CudaSlice<u8>,
     group: CudaSlice<u8>,
     slot: CudaSlice<i32>,
@@ -344,12 +348,16 @@ impl PrefillMoe {
                 logits: device.alloc::<f32>(cap * m.experts)?,
                 ids: device.alloc::<i32>(rows)?,
                 w: device.alloc::<f32>(rows)?,
+                ids_m: device.alloc::<i32>(rows)?,
+                w_m: device.alloc::<f32>(rows)?,
                 xa: device.alloc::<u8>(xa_bytes)?,
                 group: device.alloc::<u8>(group_bytes)?,
                 slot: device.alloc::<i32>(rows)?,
                 src: device.alloc::<i32>(rows)?,
                 ha: device.alloc::<u8>(ha_bytes)?,
-                dm: device.alloc::<f32>(rows * n)?,
+                // Zeroed: the peer's pairs all read row 0 at weight 0,
+                // which must be a number before any expert has written it.
+                dm: device.alloc_zeros::<f32>(rows * n)?,
                 xh: device.alloc::<u16>(cap * n)?,
                 wq: device.alloc::<u16>(n * m.n_ff)?,
                 gate: device.alloc::<f32>(cap * m.n_ff)?,
@@ -472,19 +480,6 @@ impl PrefillMoe {
                 ),
                 "expert input",
             )?;
-            check(
-                ffi::neuron_prefill_group(
-                    address(&self.ids) as *const i32,
-                    rows as i64,
-                    k as i32,
-                    m.experts as i32,
-                    address(&self.group) as *mut c_void,
-                    address(&self.slot) as *mut i32,
-                    address(&self.src) as *mut i32,
-                    stream,
-                ),
-                "group",
-            )?;
         }
 
         // Which experts the chunk routes to: the block's one host wait.
@@ -515,10 +510,52 @@ impl PrefillMoe {
             }
             None => None,
         };
-        if let Some(pp) = peer {
+        // With a peer, this card groups and combines over the routing
+        // without the peer's pairs, so its batches run past the peer's
+        // experts instead of ending at each one.
+        let (ids_g, w_c) = if peer.is_some() {
             let bytes: Vec<u8> = theirs.iter().map(|&b| u8::from(b)).collect();
-            let routed_bytes: Vec<u8> = routed.iter().map(|&b| u8::from(b)).collect();
             device.memcpy_htod(&bytes, &mut self.theirs)?;
+            // SAFETY: `ids`, `w` hold `rows` pairs and `ids_m`, `w_m` room
+            // for as many; `theirs` one byte per expert; on `stream`.
+            unsafe {
+                check(
+                    ffi::neuron_prefill_mask_theirs(
+                        address(&self.ids) as *const i32,
+                        address(&self.w) as *const f32,
+                        address(&self.theirs) as *const u8,
+                        address(&self.ids_m) as *mut i32,
+                        address(&self.w_m) as *mut f32,
+                        rows as i64,
+                        m.experts as i32,
+                        stream,
+                    ),
+                    "mask peer pairs",
+                )?;
+            }
+            (address(&self.ids_m), address(&self.w_m))
+        } else {
+            (address(&self.ids), address(&self.w))
+        };
+        // SAFETY: `ids_g` holds `rows` pairs; the tables are sized for
+        // `rows` over `m.experts`; on `stream`.
+        unsafe {
+            check(
+                ffi::neuron_prefill_group(
+                    ids_g as *const i32,
+                    rows as i64,
+                    k as i32,
+                    m.experts as i32,
+                    address(&self.group) as *mut c_void,
+                    address(&self.slot) as *mut i32,
+                    address(&self.src) as *mut i32,
+                    stream,
+                ),
+                "group",
+            )?;
+        }
+        if let Some(pp) = peer {
+            let routed_bytes: Vec<u8> = routed.iter().map(|&b| u8::from(b)).collect();
             // SAFETY: `x` holds `t` rows, `ids` and `w` `t * k` entries on
             // this device, ready on `stream`; `routed_bytes` one byte per
             // expert; `t <= cap`, the peer's buffers' size.
@@ -551,14 +588,12 @@ impl PrefillMoe {
 
         // ---- routed experts, in id order, a batch per launch. A batch
         // streams at most half the ring, so the next batch's copies run
-        // while this one computes.
+        // while this one computes. The peer's experts have no rows here.
         let per_batch_copies = (self.ring.len() / 2).max(1);
         let mut blobs: Vec<*const u8> = Vec::with_capacity(self.max_batch);
         let mut e = 0;
         while e < m.experts {
-            // A batch runs every expert of its range that has rows: the
-            // peer's are left out by ending the range before them.
-            while e < m.experts && theirs[e] {
+            while e < m.experts && !(routed[e] && !theirs[e]) {
                 e += 1;
             }
             if e == m.experts {
@@ -567,8 +602,8 @@ impl PrefillMoe {
             blobs.clear();
             let e0 = e;
             let mut filled = Vec::new();
-            while e < m.experts && e - e0 < self.max_batch && !theirs[e] {
-                if !routed[e] {
+            while e < m.experts && e - e0 < self.max_batch {
+                if !routed[e] || theirs[e] {
                     // Never read (the expert has no rows), but the
                     // kernels' staged loads check every pointer of the
                     // batch is device memory: any slot will do.
@@ -622,32 +657,13 @@ impl PrefillMoe {
             }
         }
 
-        if peer.is_some() {
-            // SAFETY: `ids`, `slot` hold the `rows` pairs, `theirs` one byte
-            // per expert, `dm` the pairs' rows; on `stream`.
-            unsafe {
-                check(
-                    ffi::neuron_prefill_zero_slots(
-                        address(&self.ids) as *const i32,
-                        address(&self.theirs) as *const u8,
-                        address(&self.slot) as *const i32,
-                        address(&self.dm) as *mut f32,
-                        rows as i32,
-                        n as i64,
-                        stream,
-                    ),
-                    "peer rows",
-                )?;
-            }
-        }
-
         // SAFETY: as above.
         unsafe {
             check(
                 ffi::neuron_prefill_moe_combine(
                     address(&self.dm) as *const f32,
                     address(&self.slot) as *const i32,
-                    address(&self.w) as *const f32,
+                    w_c as *const f32,
                     address(&self.shared) as *const f32,
                     address(&self.sg) as *const f32,
                     bo as *mut f32,
