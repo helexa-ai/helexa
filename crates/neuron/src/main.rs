@@ -66,8 +66,29 @@ struct Args {
     config: String,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Prompt-kernel paths Strata's own start-up turns on for Linux CUDA
+/// (`gdn_default_env_cuda` in its `core/arch_defaults.cpp`). The vendored
+/// kernels read them from the environment, so neuron sets the same
+/// defaults; a value already set wins, `0` included.
+/// - `STRATA_GDN_TC=1`: the GatedDeltaNet prompt recurrence in chunks, its
+///   scan on the tensor cores (within 1e-4 of the per-token kernel).
+/// - `STRATA_GDN_CONVL2=2`: the GDN conv, SiLU and q/k L2 norm in one pass.
+const STRATA_DEFAULTS: &[(&str, &str)] = &[("STRATA_GDN_TC", "1"), ("STRATA_GDN_CONVL2", "2")];
+
+fn main() -> Result<()> {
+    for (key, value) in STRATA_DEFAULTS {
+        if std::env::var_os(key).is_none() {
+            // SAFETY: no other thread exists yet; the runtime starts below.
+            unsafe { std::env::set_var(key, value) };
+        }
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -269,8 +290,8 @@ async fn daemon(args: Args) -> Result<()> {
     let registry = state.registry.read().await;
     startup::unload_all_models(&registry).await;
     tracing::info!("shutdown complete");
-    // Fast-exit instead of returning. Returning lets `#[tokio::main]`
-    // drop the runtime, which in turn waits on the blocking thread
+    // Fast-exit instead of returning. Returning lets `main` drop the
+    // runtime, which in turn waits on the blocking thread
     // pool to drain. After a CUDA driver error (OOM → illegal address)
     // a spawn_blocking thread can be wedged inside `cuCtxGetCurrent`,
     // and tokio's drain has no timeout. systemd then SIGABRTs us and
