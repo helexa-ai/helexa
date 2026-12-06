@@ -267,6 +267,10 @@ jobs:
           # the 7 GB tier, against 3.8 s for that prompt; a 9 GB tier
           # peaked at 29.9 GB, too close to the card with the snapshots
           # service adds.
+          # K/V is int8 with a scale per 64 values (#423): Strata's 16k
+          # prompt 3.15 -> 2.67 s on a private neuron, decode unchanged,
+          # 0.5 GB less at peak, and 20/20 on a ledger-retrieval probe at
+          # 16k and 31k tokens, as with FP16 K/V.
           # The second 5090 is a peer expert tier: it holds the next
           # ~27 GiB of hot experts and computes their outputs beside the
           # first card's, which more than doubled decode on a private
@@ -293,6 +297,7 @@ jobs:
               NEURON_STRATA_DENSE=1
               STRATA_EXP_MODE=8
               NEURON_PREFILL_CHUNK_TOKENS=8192
+              NEURON_KV_INT8=1
               NEURON_CUDA_EVENT_TRACKING=0
           # benjy: the everyday class (Qwen3-8B) plus the cold-swap
           # targets that take turns with it -- Z-Image and ACE-Step music.
