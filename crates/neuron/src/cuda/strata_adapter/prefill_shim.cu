@@ -131,23 +131,42 @@ __global__ void add_rows_kernel(float* __restrict__ dst, const __half* __restric
 
 unsigned blocks_for(int64_t n) { return (unsigned) ((n + 255) / 256); }
 
+// The most slices a chunk's peer work is split into, and the fewest
+// tokens worth a slice of their own.
+constexpr int kMaxSlices = 8;
+constexpr int64_t kMinSliceTokens = 1024;
+
 struct PeerPrefill {
     void* peer = nullptr;
     int dev = -1;
     int64_t cap = 0, n = 0, n_ff = 0;
     int k = 0, n_expert = 0;
+    // A chunk's tokens go to the peer in up to `slices` slices, each
+    // through three stages on streams of their own: rows in, experts,
+    // sums out. Slice i's experts run while slice i + 1's rows arrive
+    // and slice i - 1's sums leave, and the primary adds each slice's
+    // sums as they land (NEURON_PEER_PREFILL_SLICES, default 4; 1 runs
+    // the stages back to back).
+    int slices = 1;
     // on the peer
     float *w = nullptr, *dm = nullptr;
     __half* sum = nullptr;
     int32_t *ids = nullptr, *slot = nullptr, *src = nullptr;
     void *xa = nullptr, *group = nullptr, *ha = nullptr;
-    cudaStream_t stream = nullptr;
-    cudaEvent_t done = nullptr;  // on the peer: its sums are in host memory
+    cudaStream_t stream = nullptr;  // the experts
+    cudaStream_t up = nullptr;      // the rows in
+    cudaStream_t back = nullptr;    // the sums out
+    cudaEvent_t landed[kMaxSlices] = {};  // slice i's rows are on the peer
+    cudaEvent_t summed[kMaxSlices] = {};  // slice i's sums are in `sum`
+    cudaEvent_t done[kMaxSlices] = {};    // slice i's sums are in host memory
+    // the last launch's slices: token offsets, `count + 1` of them
+    int count = 0;
+    int64_t at[kMaxSlices + 1] = {};
     // on the primary: the stream that copies the chunk's rows out beside
     // the compute stream
     cudaStream_t out = nullptr;
-    cudaEvent_t ready = nullptr;  // the compute stream has the rows quantized
-    cudaEvent_t in = nullptr;     // the chunk's rows are in host memory
+    cudaEvent_t ready = nullptr;          // the compute stream has the rows quantized
+    cudaEvent_t in[kMaxSlices] = {};      // slice i's rows are in host memory
     // pinned host memory: the rows in the kernels' int8 form (uploaded by
     // the peer's own copy engine, which streams nothing else), and the
     // sums, mapped, which the primary reads where they land
@@ -163,15 +182,20 @@ void close_peer_prefill(PeerPrefill* p) {
         cudaStreamDestroy(p->out);
     }
     if (p->ready) cudaEventDestroy(p->ready);
-    if (p->in) cudaEventDestroy(p->in);
+    for (cudaEvent_t e : p->in)
+        if (e) cudaEventDestroy(e);
     if (p->dev >= 0) {
         PrefillDeviceScope scope(p->dev);
-        if (p->stream) cudaStreamSynchronize(p->stream);
+        for (cudaStream_t st : {p->up, p->stream, p->back})
+            if (st) cudaStreamSynchronize(st);
         void* bufs[] = {p->w, p->dm, p->sum, p->ids, p->slot, p->src, p->xa, p->group, p->ha};
         for (void* b : bufs)
             if (b) cudaFree(b);
-        if (p->done) cudaEventDestroy(p->done);
-        if (p->stream) cudaStreamDestroy(p->stream);
+        for (int i = 0; i < kMaxSlices; ++i)
+            for (cudaEvent_t e : {p->landed[i], p->summed[i], p->done[i]})
+                if (e) cudaEventDestroy(e);
+        for (cudaStream_t st : {p->up, p->stream, p->back})
+            if (st) cudaStreamDestroy(st);
     }
     void* hosts[] = {p->h_xa, p->h_w, p->h_sum, p->h_ids};
     for (void* h : hosts)
@@ -468,8 +492,12 @@ void* neuron_peer_prefill_open(void* peer, int64_t cap, int k, int64_t n, int64_
     p->n_ff = n_ff;
     p->n_expert = n_expert;
     const int64_t rows = cap * k;
-    bool ok = cudaEventCreateWithFlags(&p->in, cudaEventDisableTiming) == cudaSuccess;
-    ok = ok && cudaEventCreateWithFlags(&p->ready, cudaEventDisableTiming) == cudaSuccess;
+    p->slices = 4;
+    if (const char* v = std::getenv("NEURON_PEER_PREFILL_SLICES"); v != nullptr && std::atoi(v) > 0)
+        p->slices = std::atoi(v) < kMaxSlices ? std::atoi(v) : kMaxSlices;
+    bool ok = cudaEventCreateWithFlags(&p->ready, cudaEventDisableTiming) == cudaSuccess;
+    for (int i = 0; ok && i < kMaxSlices; ++i)
+        ok = cudaEventCreateWithFlags(&p->in[i], cudaEventDisableTiming) == cudaSuccess;
     ok = ok && cudaStreamCreateWithFlags(&p->out, cudaStreamNonBlocking) == cudaSuccess;
     p->dev = neuron_peer_device(peer);
     {
@@ -484,8 +512,11 @@ void* neuron_peer_prefill_open(void* peer, int64_t cap, int k, int64_t n, int64_
         ok = ok && cudaMalloc(&p->ha, fused::act_bytes(rows, n_ff)) == cudaSuccess;
         ok = ok && cudaMalloc(&p->dm, (size_t) rows * n * 4) == cudaSuccess;
         ok = ok && cudaMalloc(&p->sum, (size_t) cap * n * 2) == cudaSuccess;
-        ok = ok && cudaStreamCreateWithFlags(&p->stream, cudaStreamNonBlocking) == cudaSuccess;
-        ok = ok && cudaEventCreateWithFlags(&p->done, cudaEventDisableTiming) == cudaSuccess;
+        for (cudaStream_t* st : {&p->up, &p->stream, &p->back})
+            ok = ok && cudaStreamCreateWithFlags(st, cudaStreamNonBlocking) == cudaSuccess;
+        for (int i = 0; ok && i < kMaxSlices; ++i)
+            for (cudaEvent_t* e : {&p->landed[i], &p->summed[i], &p->done[i]})
+                ok = ok && cudaEventCreateWithFlags(e, cudaEventDisableTiming) == cudaSuccess;
     }
     // Portable, and the sums also mapped: under unified addressing their
     // host pointer is the device pointer on both cards.
@@ -523,49 +554,72 @@ int neuron_peer_prefill_launch(void* handle, int layer, const void* xa, const in
         return -1;
     }
     return guarded([&] {
-        const int64_t rows = t * p->k, n = p->n;
-        const size_t xa_bytes = fused::act_bytes(t, n);
+        const int64_t n = p->n, kk = p->k;
+        // Slices of at least kMinSliceTokens tokens, as even as they come.
+        int count = (int) ((t + kMinSliceTokens - 1) / kMinSliceTokens);
+        count = count < p->slices ? count : p->slices;
+        p->count = count;
+        for (int i = 0; i <= count; ++i) p->at[i] = t * i / count;
         // The copies out run on their own stream, so this card's own
         // experts start at once. Nothing here is rewritten before the
-        // add, which waits for the peer, which waits for these.
+        // adds, which wait for the peer, which waits for these.
         auto s0 = static_cast<cudaStream_t>(stream);
         cudaEventRecord(p->ready, s0);
         cudaStreamWaitEvent(p->out, p->ready, 0);
-        cudaMemcpyAsync(p->h_xa, xa, xa_bytes, cudaMemcpyDeviceToHost, p->out);
-        cudaMemcpyAsync(p->h_ids, ids, (size_t) rows * 4, cudaMemcpyDeviceToHost, p->out);
-        cudaMemcpyAsync(p->h_w, w, (size_t) rows * 4, cudaMemcpyDeviceToHost, p->out);
-        cudaEventRecord(p->in, p->out);
-        PrefillDeviceScope scope(p->dev);
-        cudaStream_t s = p->stream;
-        cudaStreamWaitEvent(s, p->in, 0);
-        cudaMemcpyAsync(p->xa, p->h_xa, xa_bytes, cudaMemcpyHostToDevice, s);
-        cudaMemcpyAsync(p->ids, p->h_ids, (size_t) rows * 4, cudaMemcpyHostToDevice, s);
-        cudaMemcpyAsync(p->w, p->h_w, (size_t) rows * 4, cudaMemcpyHostToDevice, s);
-        const int ne = p->n_expert;
-        keep_held_kernel<<<blocks_for(rows), 256, 0, s>>>(p->ids, row_d, rows, ne);
-        fused::group(p->ids, rows, p->k, ne, p->group, p->slot, p->src, s);
-        const fused::NativeGeom g{gu_type, d_type, gu_row, d_row, up_off, down_off};
-        fused::want_dm_f16(false);
-        // Only the held experts have rows, so batches run over consecutive
-        // ids from the first held routed expert to the last; an expert
-        // without rows takes any device pointer, never read.
-        int first = ne, last = -1;
-        for (int e = 0; e < ne; ++e)
-            if (routed[e] && row[e] != 0ull) {
-                first = first < e ? first : e;
-                last = e;
-            }
-        for (int e0 = first; e0 <= last; e0 += fused::kMaxBatch) {
-            fused::Batch b;
-            b.e0 = e0;
-            b.e1 = e0 + fused::kMaxBatch < last + 1 ? e0 + fused::kMaxBatch : last + 1;
-            for (int e = b.e0; e < b.e1; ++e)
-                b.blob[e - b.e0] = row[e] != 0ull ? (const uint8_t*) row[e] : (const uint8_t*) p->dm;
-            fused::experts_native(b, g, ne, rows, p->group, p->xa, p->src, p->ha, p->dm, s);
+        for (int i = 0; i < count; ++i) {
+            const int64_t a = p->at[i], ts = p->at[i + 1] - a;
+            const size_t xo = fused::act_bytes(a, n), xb = fused::act_bytes(ts, n);
+            cudaMemcpyAsync(p->h_xa + xo, (const uint8_t*) xa + xo, xb, cudaMemcpyDeviceToHost, p->out);
+            cudaMemcpyAsync(p->h_ids + a * kk, ids + a * kk, (size_t) (ts * kk) * 4, cudaMemcpyDeviceToHost, p->out);
+            cudaMemcpyAsync(p->h_w + a * kk, w + a * kk, (size_t) (ts * kk) * 4, cudaMemcpyDeviceToHost, p->out);
+            cudaEventRecord(p->in[i], p->out);
         }
-        peer_sum_kernel<<<(unsigned) t, 256, 0, s>>>(p->sum, p->dm, p->ids, p->w, p->slot, ne, p->k, n);
-        cudaMemcpyAsync(p->h_sum, p->sum, (size_t) t * n * 2, cudaMemcpyDeviceToHost, s);
-        cudaEventRecord(p->done, s);
+        {  // the peer's part, on the peer
+            PrefillDeviceScope scope(p->dev);
+            const int ne = p->n_expert;
+            const fused::NativeGeom g{gu_type, d_type, gu_row, d_row, up_off, down_off};
+            // Only the held experts have rows, so batches run over consecutive
+            // ids from the first held routed expert to the last; an expert
+            // without rows takes any device pointer, never read.
+            int first = ne, last = -1;
+            for (int e = 0; e < ne; ++e)
+                if (routed[e] && row[e] != 0ull) {
+                    first = first < e ? first : e;
+                    last = e;
+                }
+            for (int i = 0; i < count; ++i) {
+                const int64_t a = p->at[i], ts = p->at[i + 1] - a, rows = ts * kk;
+                const size_t xo = fused::act_bytes(a, n), xb = fused::act_bytes(ts, n);
+                uint8_t* xa_s = (uint8_t*) p->xa + xo;
+                int32_t* ids_s = p->ids + a * kk;
+                float* w_s = p->w + a * kk;
+                cudaStreamWaitEvent(p->up, p->in[i], 0);
+                cudaMemcpyAsync(xa_s, p->h_xa + xo, xb, cudaMemcpyHostToDevice, p->up);
+                cudaMemcpyAsync(ids_s, p->h_ids + a * kk, (size_t) rows * 4, cudaMemcpyHostToDevice, p->up);
+                cudaMemcpyAsync(w_s, p->h_w + a * kk, (size_t) rows * 4, cudaMemcpyHostToDevice, p->up);
+                cudaEventRecord(p->landed[i], p->up);
+                // The experts, over the slice alone: the grouping's tables,
+                // `ha` and `dm` are the stream's, one slice at a time.
+                cudaStream_t s = p->stream;
+                cudaStreamWaitEvent(s, p->landed[i], 0);
+                keep_held_kernel<<<blocks_for(rows), 256, 0, s>>>(ids_s, row_d, rows, ne);
+                fused::group(ids_s, rows, p->k, ne, p->group, p->slot, p->src, s);
+                fused::want_dm_f16(false);
+                for (int e0 = first; e0 <= last; e0 += fused::kMaxBatch) {
+                    fused::Batch b;
+                    b.e0 = e0;
+                    b.e1 = e0 + fused::kMaxBatch < last + 1 ? e0 + fused::kMaxBatch : last + 1;
+                    for (int e = b.e0; e < b.e1; ++e)
+                        b.blob[e - b.e0] = row[e] != 0ull ? (const uint8_t*) row[e] : (const uint8_t*) p->dm;
+                    fused::experts_native(b, g, ne, rows, p->group, xa_s, p->src, p->ha, p->dm, s);
+                }
+                peer_sum_kernel<<<(unsigned) ts, 256, 0, s>>>(p->sum + a * n, p->dm, ids_s, w_s, p->slot, ne, p->k, n);
+                cudaEventRecord(p->summed[i], s);
+                cudaStreamWaitEvent(p->back, p->summed[i], 0);
+                cudaMemcpyAsync(p->h_sum + a * n, p->sum + a * n, (size_t) (ts * n) * 2, cudaMemcpyDeviceToHost, p->back);
+                cudaEventRecord(p->done[i], p->back);
+            }
+        }
     });
 }
 
@@ -577,11 +631,19 @@ int neuron_peer_prefill_add(void* handle, float* bo, int64_t t, void* stream) {
         g_last_error = "peer prefill chunk out of range";
         return -1;
     }
+    if (t != p->at[p->count]) {
+        g_last_error = "peer prefill add for a chunk the last launch did not cover";
+        return -1;
+    }
     return guarded([&] {
+        // Slice by slice, as each lands: the early slices are added while
+        // the peer still computes the later ones.
         auto s0 = static_cast<cudaStream_t>(stream);
-        cudaStreamWaitEvent(s0, p->done, 0);
-        const int64_t total = t * p->n;
-        add_rows_kernel<<<blocks_for(total), 256, 0, s0>>>(bo, p->h_sum, total);
+        for (int i = 0; i < p->count; ++i) {
+            const int64_t a = p->at[i] * p->n, len = (p->at[i + 1] - p->at[i]) * p->n;
+            cudaStreamWaitEvent(s0, p->done[i], 0);
+            add_rows_kernel<<<blocks_for(len), 256, 0, s0>>>(bo + a, p->h_sum + a, len);
+        }
     });
 }
 

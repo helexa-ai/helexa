@@ -17,7 +17,10 @@
 //!   comes back to be added after the combine (after Strata's second-GPU
 //!   prompt path). This card groups and combines over the routing with
 //!   those pairs masked out (no rows, weight 0), so its batches run past
-//!   the peer's experts, and never copies them.
+//!   the peer's experts, and never copies them. The peer's work is split
+//!   into token slices (`NEURON_PEER_PREFILL_SLICES`, default 4) whose
+//!   rows in, experts and sums out overlap, and each slice's sums are
+//!   added as they land.
 //! - The shared expert's Q8_0 projections are dequantized to FP16 once
 //!   per chunk and multiplied on the FP16 tensor cores.
 //!
