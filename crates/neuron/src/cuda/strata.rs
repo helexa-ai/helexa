@@ -605,8 +605,9 @@ unsafe extern "C" {
     ) -> *mut c_void;
     /// Queues the peer's share of `layer` for `t` tokens (`xa`, the rows in
     /// the int8 form `neuron_prefill_quantize_act` writes, and `ids`, `w`,
-    /// on the primary, ready on `stream`): the routed experts it holds,
-    /// summed per token. `routed` is one host byte per expert.
+    /// on the primary, ready on `stream`): the experts marked in `theirs`
+    /// (one host byte per expert; each must be one the peer holds), summed
+    /// per token.
     #[allow(clippy::too_many_arguments)]
     pub fn neuron_peer_prefill_launch(
         handle: *mut c_void,
@@ -615,7 +616,7 @@ unsafe extern "C" {
         ids: *const i32,
         w: *const f32,
         t: i64,
-        routed: *const u8,
+        theirs: *const u8,
         gu_type: i32,
         d_type: i32,
         gu_row: usize,
@@ -638,8 +639,9 @@ unsafe extern "C" {
     pub fn neuron_peer_prefill_pull(handle: *mut c_void, copy: *mut c_void) -> i32;
     pub fn neuron_peer_prefill_close(handle: *mut c_void);
     /// `ids_m`, `w_m`: the `rows` pairs of `ids`, `w` with each pair whose
-    /// expert is marked in `theirs` (one device byte per expert) moved out
-    /// of range and weighted 0.
+    /// expert is marked in `theirs` (one host byte per expert, at most 512;
+    /// read at the call, passed to the kernel by value) moved out of range
+    /// and weighted 0.
     pub fn neuron_prefill_mask_theirs(
         ids: *const i32,
         w: *const f32,

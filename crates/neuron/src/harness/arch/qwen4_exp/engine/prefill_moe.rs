@@ -358,11 +358,6 @@ pub struct PrefillMoe {
     h16: CudaSlice<u16>,
     shared: CudaSlice<f32>,
     sg: CudaSlice<f32>,
-    /// Per layer, one byte per expert: whether the peer holds it. Made at
-    /// the layer's first chunk and kept, since the peer's share never
-    /// changes; a per-chunk upload would queue on the copy engine behind
-    /// every expert copy already there.
-    held: Vec<Option<CudaSlice<u8>>>,
     /// The peer card's share of the experts, opened at its first chunk.
     peer: Option<PeerPrefill>,
     ring: Ring,
@@ -418,7 +413,6 @@ impl PrefillMoe {
                 h16: device.alloc::<u16>(cap * m.n_ff)?,
                 shared: device.alloc::<f32>(cap * n)?,
                 sg: device.alloc::<f32>(cap)?,
-                held: Vec::new(),
                 peer: None,
                 ring: Ring::new(device, ring_slots, max_blob)?,
                 max_batch,
@@ -567,28 +561,17 @@ impl PrefillMoe {
         // With a peer, this card groups and combines over the routing
         // without the peer's pairs, so its batches run past the peer's
         // experts instead of ending at each one.
-        // Every expert a pair names is routed, so "the peer holds it" picks
-        // the same pairs as "the peer computes it in this chunk".
-        let (ids_g, w_c) = if let (Some(_), Some(share)) = (peer, &experts.peer) {
-            let layer = experts.layer;
-            if self.held.len() <= layer {
-                self.held.resize_with(layer + 1, || None);
-            }
-            if self.held[layer].is_none() {
-                let bytes: Vec<u8> = share.held.iter().map(|&b| u8::from(b)).collect();
-                let mut table = device.alloc_zeros::<u8>(bytes.len())?;
-                device.memcpy_htod(&bytes, &mut table)?;
-                self.held[layer] = Some(table);
-            }
-            let held = address(self.held[layer].as_ref().expect("made above"));
+        let theirs_bytes: Vec<u8> = theirs.iter().map(|&b| u8::from(b)).collect();
+        let (ids_g, w_c) = if peer.is_some() {
             // SAFETY: `ids`, `w` hold `rows` pairs and `ids_m`, `w_m` room
-            // for as many; `held` one byte per expert; on `stream`.
+            // for as many; `theirs_bytes` one host byte per expert, read
+            // during the call; on `stream`.
             unsafe {
                 check(
                     ffi::neuron_prefill_mask_theirs(
                         address(&self.ids) as *const i32,
                         address(&self.w) as *const f32,
-                        held as *const u8,
+                        theirs_bytes.as_ptr(),
                         address(&self.ids_m) as *mut i32,
                         address(&self.w_m) as *mut f32,
                         rows as i64,
@@ -620,10 +603,10 @@ impl PrefillMoe {
             )?;
         }
         if let Some(pp) = peer {
-            let routed_bytes: Vec<u8> = routed.iter().map(|&b| u8::from(b)).collect();
             // SAFETY: `xa` holds `t` quantized rows, `ids` and `w` `t * k` entries on
-            // this device, ready on `stream`; `routed_bytes` one byte per
-            // expert; `t <= cap`, the peer's buffers' size.
+            // this device, ready on `stream`; `theirs_bytes` one byte per
+            // expert, each marked one the peer holds; `t <= cap`, the
+            // peer's buffers' size.
             unsafe {
                 check(
                     ffi::neuron_peer_prefill_launch(
@@ -633,7 +616,7 @@ impl PrefillMoe {
                         address(&self.ids) as *const i32,
                         address(&self.w) as *const f32,
                         t as i64,
-                        routed_bytes.as_ptr(),
+                        theirs_bytes.as_ptr(),
                         experts.gu_type,
                         experts.d_type,
                         experts.gu_row,
@@ -706,10 +689,13 @@ impl PrefillMoe {
                 }
                 e += 1;
             }
-            // One copy stream, in order: the batch's last copy covers
-            // the others.
-            if let Some(&last) = filled.last() {
-                Ring::wait(main, self.ring.copied[last])?;
+            // Wait for each of the batch's copies. One copy stream runs
+            // them in order, but the batch's slots need not be in that
+            // order: a copy made here queues behind every prefetched one,
+            // so a batch holding one before an expert prefetched earlier
+            // would read it unlanded if only its last slot were waited on.
+            for &slot in &filled {
+                Ring::wait(main, self.ring.copied[slot])?;
             }
             // SAFETY: `blobs` holds `e - e0` pointers, each a live blob
             // (tier slot or filled ring slot), or for an expert with no

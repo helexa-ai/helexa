@@ -96,27 +96,45 @@ __global__ void peer_sum_kernel(__half* __restrict__ sum, const float* __restric
     }
 }
 
-// The peer keeps the pairs of the experts it holds: every other pair's id
-// goes out of range, which the grouping skips (no rows, no tiles), so one
-// batch can span experts the peer does not hold.
-__global__ void keep_held_kernel(int32_t* __restrict__ ids, const unsigned long long* __restrict__ row, int64_t n,
-                                 int n_expert) {
+// The experts the peer computes in a chunk, one bit each. It changes
+// every chunk, so it travels as a kernel argument: an upload of it would
+// be a copy-engine transfer, queued behind the expert blobs the primary's
+// copy engine is streaming.
+constexpr int kMaskExperts = 512;
+struct ExpertMask {
+    unsigned long long bits[kMaskExperts / 64];
+};
+
+__host__ __device__ inline bool mask_has(const ExpertMask& m, int e) {
+    return (unsigned) e < (unsigned) kMaskExperts && ((m.bits[e >> 6] >> (e & 63)) & 1ull) != 0;
+}
+
+ExpertMask mask_of(const uint8_t* theirs, int n_expert) {
+    ExpertMask m{};
+    for (int e = 0; e < n_expert && e < kMaskExperts; ++e)
+        if (theirs[e] != 0) m.bits[e >> 6] |= 1ull << (e & 63);
+    return m;
+}
+
+// The peer keeps the pairs of the experts it computes: every other pair's
+// id goes out of range, which the grouping skips (no rows, no tiles), so
+// one batch can span experts it does not compute.
+__global__ void keep_theirs_kernel(int32_t* __restrict__ ids, ExpertMask theirs, int64_t n, int n_expert) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const int e = ids[i];
-    if ((unsigned) e >= (unsigned) n_expert || row[e] == 0ull) ids[i] = n_expert;
+    if ((unsigned) e >= (unsigned) n_expert || !mask_has(theirs, e)) ids[i] = n_expert;
 }
 
 // The primary's view of the routing without the peer's pairs: their ids
 // out of range (the grouping gives them no rows and slot 0) and their
 // weights 0 (so the combine adds nothing for them).
-__global__ void mask_theirs_kernel(const int32_t* __restrict__ ids, const float* __restrict__ w,
-                                   const unsigned char* __restrict__ theirs, int32_t* __restrict__ ids_m,
-                                   float* __restrict__ w_m, int64_t n, int n_expert) {
+__global__ void mask_theirs_kernel(const int32_t* __restrict__ ids, const float* __restrict__ w, ExpertMask theirs,
+                                   int32_t* __restrict__ ids_m, float* __restrict__ w_m, int64_t n, int n_expert) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const int e = ids[i];
-    const bool peer = (unsigned) e < (unsigned) n_expert && theirs[e] != 0;
+    const bool peer = (unsigned) e < (unsigned) n_expert && mask_has(theirs, e);
     ids_m[i] = peer ? n_expert : e;
     w_m[i] = peer ? 0.f : w[i];
 }
@@ -547,13 +565,13 @@ void* neuron_peer_prefill_open(void* peer, int64_t cap, int k, int64_t n, int64_
 
 /// Queues the peer's share of `layer` for `t` tokens: `xa` (the t rows in
 /// the kernels' int8 form, `neuron_prefill_quantize_act`), `ids` and `w`
-/// (t x k) on the primary, ready on `stream`. `routed[e]`
-/// (host, one byte per expert) says whether the chunk routes to expert
-/// e; the peer computes the routed experts it holds, and leaves one sum
-/// row per token for `neuron_peer_prefill_add`. The geometry is the
+/// (t x k) on the primary, ready on `stream`. `theirs[e]`
+/// (host, one byte per expert) says whether the peer computes expert e
+/// in this chunk: one it holds that the chunk routes to.
+/// It leaves one sum row per token for `neuron_peer_prefill_add`. The geometry is the
 /// layer's, as for `neuron_prefill_experts`.
 int neuron_peer_prefill_launch(void* handle, int layer, const void* xa, const int32_t* ids, const float* w, int64_t t,
-                               const uint8_t* routed, int gu_type, int d_type, size_t gu_row, size_t d_row,
+                               const uint8_t* theirs, int gu_type, int d_type, size_t gu_row, size_t d_row,
                                size_t up_off, size_t down_off, void* stream) {
     auto* p = static_cast<PeerPrefill*>(handle);
     if (t <= 0 || t > p->cap) {
@@ -561,11 +579,20 @@ int neuron_peer_prefill_launch(void* handle, int layer, const void* xa, const in
         return -1;
     }
     const unsigned long long* row = neuron_peer_layer_row(p->peer, layer, 0);
-    const unsigned long long* row_d = neuron_peer_layer_row(p->peer, layer, 1);
-    if (row == nullptr || row_d == nullptr) {
+    if (row == nullptr) {
         g_last_error = "the peer holds no experts of this layer";
         return -1;
     }
+    if (p->n_expert > kMaskExperts) {
+        g_last_error = "more experts than a peer mask holds";
+        return -1;
+    }
+    for (int e = 0; e < p->n_expert; ++e)
+        if (theirs[e] != 0 && row[e] == 0ull) {
+            g_last_error = "the peer was given an expert it does not hold";
+            return -1;
+        }
+    const ExpertMask mask = mask_of(theirs, p->n_expert);
     return guarded([&] {
         const int64_t n = p->n, kk = p->k;
         // Slices of at least kMinSliceTokens tokens, as even as they come.
@@ -592,12 +619,12 @@ int neuron_peer_prefill_launch(void* handle, int layer, const void* xa, const in
             PrefillDeviceScope scope(p->dev);
             const int ne = p->n_expert;
             const fused::NativeGeom g{gu_type, d_type, gu_row, d_row, up_off, down_off};
-            // Only the held experts have rows, so batches run over consecutive
-            // ids from the first held routed expert to the last; an expert
-            // without rows takes any device pointer, never read.
+            // Only its experts have rows, so batches run over consecutive
+            // ids from the first to the last; an expert without rows takes
+            // any device pointer, never read.
             int first = ne, last = -1;
             for (int e = 0; e < ne; ++e)
-                if (routed[e] && row[e] != 0ull) {
+                if (theirs[e] != 0) {
                     first = first < e ? first : e;
                     last = e;
                 }
@@ -616,7 +643,7 @@ int neuron_peer_prefill_launch(void* handle, int layer, const void* xa, const in
                 // `ha` and `dm` are the stream's, one slice at a time.
                 cudaStream_t s = p->stream;
                 cudaStreamWaitEvent(s, p->landed[i], 0);
-                keep_held_kernel<<<blocks_for(rows), 256, 0, s>>>(ids_s, row_d, rows, ne);
+                keep_theirs_kernel<<<blocks_for(rows), 256, 0, s>>>(ids_s, mask, rows, ne);
                 fused::group(ids_s, rows, p->k, ne, p->group, p->slot, p->src, s);
                 fused::want_dm_f16(false);
                 for (int e0 = first; e0 <= last; e0 += fused::kMaxBatch) {
@@ -624,7 +651,7 @@ int neuron_peer_prefill_launch(void* handle, int layer, const void* xa, const in
                     b.e0 = e0;
                     b.e1 = e0 + fused::kMaxBatch < last + 1 ? e0 + fused::kMaxBatch : last + 1;
                     for (int e = b.e0; e < b.e1; ++e)
-                        b.blob[e - b.e0] = row[e] != 0ull ? (const uint8_t*) row[e] : (const uint8_t*) p->dm;
+                        b.blob[e - b.e0] = theirs[e] != 0 ? (const uint8_t*) row[e] : (const uint8_t*) p->dm;
                     fused::experts_native(b, g, ne, rows, p->group, xa_s, p->src, p->ha, p->dm, s);
                 }
                 peer_sum_kernel<<<(unsigned) ts, 256, 0, s>>>(p->sum + a * n, p->dm, ids_s, w_s, p->slot, ne, p->k, n);
@@ -694,9 +721,14 @@ int neuron_peer_prefill_pull(void* handle, void* copy) {
 /// combine over them, and this card's batches can span the peer's experts.
 int neuron_prefill_mask_theirs(const int32_t* ids, const float* w, const uint8_t* theirs, int32_t* ids_m, float* w_m,
                                int64_t rows, int n_expert, void* stream) {
+    if (n_expert > kMaskExperts) {
+        g_last_error = "more experts than a peer mask holds";
+        return -1;
+    }
+    const ExpertMask mask = mask_of(theirs, n_expert);
     return guarded([&] {
         if (rows > 0)
-            mask_theirs_kernel<<<blocks_for(rows), 256, 0, (cudaStream_t) stream>>>(ids, w, theirs, ids_m, w_m, rows,
+            mask_theirs_kernel<<<blocks_for(rows), 256, 0, (cudaStream_t) stream>>>(ids, w, mask, ids_m, w_m, rows,
                                                                                    n_expert);
     });
 }
