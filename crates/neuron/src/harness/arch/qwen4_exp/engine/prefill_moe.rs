@@ -20,7 +20,11 @@
 //!   the peer's experts, and never copies them. The peer's work is split
 //!   into token slices (`NEURON_PEER_PREFILL_SLICES`, default 4) whose
 //!   rows in, experts and sums out overlap, and each slice's sums are
-//!   added as they land.
+//!   added as they land. This card's copy engine brings each slice's
+//!   sums into its memory, queued between this layer's expert copies and
+//!   the next layer's, so the add reads them from device memory rather
+//!   than across the bus (`NEURON_PEER_PREFILL_PULL=0` reads them across
+//!   the bus).
 //! - The shared expert's Q8_0 projections are dequantized to FP16 once
 //!   per chunk and multiplied on the FP16 tensor cores.
 //!
@@ -721,6 +725,19 @@ impl PrefillMoe {
         // Queued copies of this layer nothing read (experts the chunk did
         // not route to).
         self.ring.release_all(main)?;
+        // The peer's sums come in on the copy stream as they land, after
+        // this layer's expert copies and before the next layer's, so the
+        // add reads them from this card's memory.
+        if let Some(pp) = peer {
+            // SAFETY: `pp` launched this layer above; the copy stream is
+            // this device's and outlives the call.
+            unsafe {
+                check(
+                    ffi::neuron_peer_prefill_pull(pp, self.ring.copy as *mut c_void),
+                    "peer sums in",
+                )?;
+            }
+        }
         if let Some(next) = next {
             self.prefetch(next, rows, m)?;
         }

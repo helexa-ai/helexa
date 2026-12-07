@@ -632,6 +632,10 @@ unsafe extern "C" {
         t: i64,
         stream: *mut c_void,
     ) -> i32;
+    /// Queues on `copy` (a stream of the primary) the copies of the last
+    /// launch's sums into the primary's memory, for the add to read
+    /// there. Between the launch and its add.
+    pub fn neuron_peer_prefill_pull(handle: *mut c_void, copy: *mut c_void) -> i32;
     pub fn neuron_peer_prefill_close(handle: *mut c_void);
     /// `ids_m`, `w_m`: the `rows` pairs of `ids`, `w` with each pair whose
     /// expert is marked in `theirs` (one device byte per expert) moved out

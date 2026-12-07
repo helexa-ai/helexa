@@ -167,6 +167,11 @@ struct PeerPrefill {
     cudaStream_t out = nullptr;
     cudaEvent_t ready = nullptr;          // the compute stream has the rows quantized
     cudaEvent_t in[kMaxSlices] = {};      // slice i's rows are in host memory
+    // the sums brought into this card's memory by a copy engine
+    // (`neuron_peer_prefill_pull`), for an add that reads them there
+    __half* d_sum = nullptr;
+    cudaEvent_t pulled[kMaxSlices] = {};  // slice i's sums are in `d_sum`
+    bool pulling = false;                 // the last launch's sums were pulled
     // pinned host memory: the rows in the kernels' int8 form (uploaded by
     // the peer's own copy engine, which streams nothing else), and the
     // sums, mapped, which the primary reads where they land
@@ -184,6 +189,12 @@ void close_peer_prefill(PeerPrefill* p) {
     if (p->ready) cudaEventDestroy(p->ready);
     for (cudaEvent_t e : p->in)
         if (e) cudaEventDestroy(e);
+    for (cudaEvent_t e : p->pulled)
+        if (e) {
+            cudaEventSynchronize(e);
+            cudaEventDestroy(e);
+        }
+    if (p->d_sum) cudaFree(p->d_sum);
     if (p->dev >= 0) {
         PrefillDeviceScope scope(p->dev);
         for (cudaStream_t st : {p->up, p->stream, p->back})
@@ -497,7 +508,9 @@ void* neuron_peer_prefill_open(void* peer, int64_t cap, int k, int64_t n, int64_
         p->slices = std::atoi(v) < kMaxSlices ? std::atoi(v) : kMaxSlices;
     bool ok = cudaEventCreateWithFlags(&p->ready, cudaEventDisableTiming) == cudaSuccess;
     for (int i = 0; ok && i < kMaxSlices; ++i)
-        ok = cudaEventCreateWithFlags(&p->in[i], cudaEventDisableTiming) == cudaSuccess;
+        ok = cudaEventCreateWithFlags(&p->in[i], cudaEventDisableTiming) == cudaSuccess &&
+             cudaEventCreateWithFlags(&p->pulled[i], cudaEventDisableTiming) == cudaSuccess;
+    ok = ok && cudaMalloc(&p->d_sum, (size_t) cap * n * 2) == cudaSuccess;
     ok = ok && cudaStreamCreateWithFlags(&p->out, cudaStreamNonBlocking) == cudaSuccess;
     p->dev = neuron_peer_device(peer);
     {
@@ -559,6 +572,7 @@ int neuron_peer_prefill_launch(void* handle, int layer, const void* xa, const in
         int count = (int) ((t + kMinSliceTokens - 1) / kMinSliceTokens);
         count = count < p->slices ? count : p->slices;
         p->count = count;
+        p->pulling = false;
         for (int i = 0; i <= count; ++i) p->at[i] = t * i / count;
         // The copies out run on their own stream, so this card's own
         // experts start at once. Nothing here is rewritten before the
@@ -641,9 +655,36 @@ int neuron_peer_prefill_add(void* handle, float* bo, int64_t t, void* stream) {
         auto s0 = static_cast<cudaStream_t>(stream);
         for (int i = 0; i < p->count; ++i) {
             const int64_t a = p->at[i] * p->n, len = (p->at[i + 1] - p->at[i]) * p->n;
-            cudaStreamWaitEvent(s0, p->done[i], 0);
-            add_rows_kernel<<<blocks_for(len), 256, 0, s0>>>(bo + a, p->h_sum + a, len);
+            cudaStreamWaitEvent(s0, p->pulling ? p->pulled[i] : p->done[i], 0);
+            add_rows_kernel<<<blocks_for(len), 256, 0, s0>>>(bo + a, (p->pulling ? p->d_sum : p->h_sum) + a, len);
         }
+        p->pulling = false;
+    });
+}
+
+/// Queues, on `copy` (a stream of this card), the copies of the last
+/// launch's sums into this card's memory, slice by slice as each lands, so
+/// `neuron_peer_prefill_add` reads them from device memory instead of
+/// across the bus from the compute stream. Queue it on the stream that
+/// carries this card's expert copies, after the layer's own copies and
+/// before the next layer's: that stream's order decides which waits
+/// (`NEURON_PEER_PREFILL_PULL=0` leaves the sums where they land).
+int neuron_peer_prefill_pull(void* handle, void* copy) {
+    auto* p = static_cast<PeerPrefill*>(handle);
+    static const bool off = [] {
+        const char* v = std::getenv("NEURON_PEER_PREFILL_PULL");
+        return v != nullptr && v[0] == '0' && v[1] == '\0';
+    }();
+    if (off) return 0;
+    return guarded([&] {
+        auto cs = static_cast<cudaStream_t>(copy);
+        for (int i = 0; i < p->count; ++i) {
+            const int64_t a = p->at[i] * p->n, len = (p->at[i + 1] - p->at[i]) * p->n;
+            cudaStreamWaitEvent(cs, p->done[i], 0);
+            cudaMemcpyAsync(p->d_sum + a, p->h_sum + a, (size_t) len * 2, cudaMemcpyHostToDevice, cs);
+            cudaEventRecord(p->pulled[i], cs);
+        }
+        p->pulling = true;
     });
 }
 
