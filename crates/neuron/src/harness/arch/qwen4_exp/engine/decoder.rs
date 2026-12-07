@@ -656,14 +656,15 @@ impl NativeDecoder {
     fn prefill_buffers(&self, cap: usize) -> Result<Prefill> {
         // Expert slots the prompt path streams through. Each layer's MoE
         // block queues the next layer's copies here (`PrefillMoe::prefetch`),
-        // so the ring should hold most of a layer's streamed experts: on a
-        // 5090 with a 7 GB tier and a peer card that is ~200, and 128 slots
-        // (~450 MB at UD-IQ4_XS's largest blob) recover nearly all of the
-        // overlap 192 do.
+        // so the ring should hold a layer's streamed experts: on a 5090 with
+        // a 7 GB tier and a peer card that is ~230, and 256 slots (~900 MB
+        // at UD-IQ4_XS's largest blob) let a 16k chunk's copies run through
+        // the next layer's mixer instead of stopping at 128 slots and
+        // stalling its experts. Short chunks prefetch less of it.
         let ring: usize = std::env::var("NEURON_PREFILL_RING")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(128);
+            .unwrap_or(256);
         let d = &self.device;
         // Measured by carving an empty region, then carved for real.
         let shared_bytes = {

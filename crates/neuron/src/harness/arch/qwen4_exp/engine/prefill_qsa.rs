@@ -71,6 +71,11 @@ pub struct PrefillQsa {
     idx_raw: CudaSlice<f32>,
     q_idx: CudaSlice<f32>,
     steps: CudaSlice<i32>,
+    /// The `(pos0, t)` the uploaded `steps` were built for: they depend on
+    /// nothing else, so a chunk's attention layers share one upload.
+    steps_for: Option<(i64, i64)>,
+    /// The host copy of `steps`, which the selection reads too.
+    steps_host: Vec<i32>,
     scores: CudaSlice<f32>,
     ids: CudaSlice<i32>,
     attn: Buf<f32>,
@@ -106,6 +111,8 @@ impl PrefillQsa {
             idx_raw: device.alloc_zeros(cap * a.index_dim)?,
             q_idx: device.alloc_zeros(cap * INDEX_HEADS * a.index_dim)?,
             steps: device.alloc_zeros(cap * STEP)?,
+            steps_for: None,
+            steps_host: Vec::new(),
             scores: device.alloc_zeros(SELECT_BATCH.min(cap) * a.max_blocks())?,
             ids: device.alloc_zeros(cap * a.cap)?,
             attn: shared.take(cap * qw)?,
@@ -209,10 +216,16 @@ impl PrefillQsa {
             n,
         )?;
 
-        let mut steps = vec![0i32; t * STEP];
-        // SAFETY: `steps` holds `STEP * t` entries.
-        unsafe { ffi::neuron_prefill_qsa_steps(steps.as_mut_ptr(), p0, ti) };
-        device.memcpy_htod(&steps, &mut self.steps.slice_mut(..t * STEP))?;
+        // Once per chunk: an upload on this stream queues behind every
+        // expert copy already on the card's copy engine.
+        if self.steps_for != Some((p0, ti)) {
+            self.steps_host.clear();
+            self.steps_host.resize(t * STEP, 0);
+            // SAFETY: `steps_host` holds `STEP * t` entries.
+            unsafe { ffi::neuron_prefill_qsa_steps(self.steps_host.as_mut_ptr(), p0, ti) };
+            device.memcpy_htod(&self.steps_host, &mut self.steps.slice_mut(..t * STEP))?;
+            self.steps_for = Some((p0, ti));
+        }
 
         // SAFETY (every launch below): each pointer is a live device
         // buffer of at least the size its kernel reads or writes for `t`
@@ -321,7 +334,7 @@ impl PrefillQsa {
             // reaches the batch's last query's completed blocks
             for t0 in (0..t).step_by(SELECT_BATCH) {
                 let nb = SELECT_BATCH.min(t - t0);
-                let active = i64::from(steps[(t0 + nb - 1) * STEP + STEP_NBID]) + 1;
+                let active = i64::from(self.steps_host[(t0 + nb - 1) * STEP + STEP_NBID]) + 1;
                 check(
                     ffi::neuron_prefill_qsa_select(
                         address(&cache.pooled) as *const f32,

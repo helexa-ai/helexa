@@ -177,6 +177,12 @@ struct Ring {
     pending: std::collections::VecDeque<(usize, usize, usize)>,
 }
 
+/// Chunks of at least this many tokens prefetch a whole ring of the next
+/// layer's experts; shorter ones at most `SHALLOW_PREFETCH_SLOTS`
+/// (`PrefillMoe::prefetch`).
+const DEEP_PREFETCH_TOKENS: usize = 8192;
+const SHALLOW_PREFETCH_SLOTS: usize = 128;
+
 fn driver_check(status: sys::CUresult, what: &str) -> Result<()> {
     ensure!(
         status == sys::CUresult::CUDA_SUCCESS,
@@ -352,8 +358,11 @@ pub struct PrefillMoe {
     h16: CudaSlice<u16>,
     shared: CudaSlice<f32>,
     sg: CudaSlice<f32>,
-    /// Per expert, whether the peer computes it in this chunk.
-    theirs: CudaSlice<u8>,
+    /// Per layer, one byte per expert: whether the peer holds it. Made at
+    /// the layer's first chunk and kept, since the peer's share never
+    /// changes; a per-chunk upload would queue on the copy engine behind
+    /// every expert copy already there.
+    held: Vec<Option<CudaSlice<u8>>>,
     /// The peer card's share of the experts, opened at its first chunk.
     peer: Option<PeerPrefill>,
     ring: Ring,
@@ -409,7 +418,7 @@ impl PrefillMoe {
                 h16: device.alloc::<u16>(cap * m.n_ff)?,
                 shared: device.alloc::<f32>(cap * n)?,
                 sg: device.alloc::<f32>(cap)?,
-                theirs: device.alloc::<u8>(m.experts)?,
+                held: Vec::new(),
                 peer: None,
                 ring: Ring::new(device, ring_slots, max_blob)?,
                 max_batch,
@@ -558,17 +567,28 @@ impl PrefillMoe {
         // With a peer, this card groups and combines over the routing
         // without the peer's pairs, so its batches run past the peer's
         // experts instead of ending at each one.
-        let (ids_g, w_c) = if peer.is_some() {
-            let bytes: Vec<u8> = theirs.iter().map(|&b| u8::from(b)).collect();
-            device.memcpy_htod(&bytes, &mut self.theirs)?;
+        // Every expert a pair names is routed, so "the peer holds it" picks
+        // the same pairs as "the peer computes it in this chunk".
+        let (ids_g, w_c) = if let (Some(_), Some(share)) = (peer, &experts.peer) {
+            let layer = experts.layer;
+            if self.held.len() <= layer {
+                self.held.resize_with(layer + 1, || None);
+            }
+            if self.held[layer].is_none() {
+                let bytes: Vec<u8> = share.held.iter().map(|&b| u8::from(b)).collect();
+                let mut table = device.alloc_zeros::<u8>(bytes.len())?;
+                device.memcpy_htod(&bytes, &mut table)?;
+                self.held[layer] = Some(table);
+            }
+            let held = address(self.held[layer].as_ref().expect("made above"));
             // SAFETY: `ids`, `w` hold `rows` pairs and `ids_m`, `w_m` room
-            // for as many; `theirs` one byte per expert; on `stream`.
+            // for as many; `held` one byte per expert; on `stream`.
             unsafe {
                 check(
                     ffi::neuron_prefill_mask_theirs(
                         address(&self.ids) as *const i32,
                         address(&self.w) as *const f32,
-                        address(&self.theirs) as *const u8,
+                        held as *const u8,
                         address(&self.ids_m) as *mut i32,
                         address(&self.w_m) as *mut f32,
                         rows as i64,
@@ -778,6 +798,14 @@ impl PrefillMoe {
     /// Over a chunk of `rows` routed pairs this many, nearly every expert
     /// is routed; for a short chunk the guess is poor and the copies are
     /// left to the block itself. `NEURON_PREFILL_PREFETCH=0` turns it off.
+    ///
+    /// How far ahead depends on the chunk. A chunk of `DEEP_PREFETCH_TOKENS`
+    /// or more routes nearly every expert, so the whole ring is worth
+    /// filling while the next layer's mixer runs. A shorter one leaves
+    /// more experts unrouted, and every guess it never reads is bandwidth
+    /// taken from the copies it does need: on a 5090 a 4k chunk is
+    /// link-bound, and filling 256 slots instead of 128 copied 2 GB more
+    /// and ran ~60 ms slower, where a 16k chunk ran ~65 ms faster.
     fn prefetch(&mut self, next: &PrefillLayer, rows: usize, m: &MoeShapes) -> Result<()> {
         static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
             std::env::var("NEURON_PREFILL_PREFETCH").is_ok_and(|v| v == "0")
@@ -785,8 +813,13 @@ impl PrefillMoe {
         if *OFF || rows < 4 * m.experts || next.blob_bytes > self.ring.slot_bytes {
             return Ok(());
         }
+        let depth = if rows >= DEEP_PREFETCH_TOKENS * m.k {
+            self.ring.len()
+        } else {
+            self.ring.len().min(SHALLOW_PREFETCH_SLOTS)
+        };
         for e in 0..m.experts {
-            if self.ring.pending.len() == self.ring.len() {
+            if self.ring.pending.len() >= depth {
                 break;
             }
             let peer = next.peer.as_ref().is_some_and(|p| p.held[e]);
