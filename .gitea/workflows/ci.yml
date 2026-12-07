@@ -298,6 +298,12 @@ jobs:
       # probe binaries that require it) is first compiled by the deploy
       # build on main.
       CUDA_COMPUTE_CAP: "120"
+      # candle-flash-attn's kernels are kept between jobs
+      # (script/flash-attn-cache.sh). cudaforge matches its cache by
+      # absolute path, so both directories are fixed; each job runs in a
+      # container of its own, so a fixed path is never shared.
+      CANDLE_FLASH_ATTN_BUILD_DIR: /var/tmp/candle-flash-attn-sm120
+      CUDAFORGE_HOME: /var/tmp/cudaforge
     steps:
       - uses: actions/checkout@v4
       # sccache probing + failure classification lives in the shared
@@ -316,6 +322,8 @@ jobs:
         run: |
           cargo fetch || true
           script/seed-cutlass.sh
+      - name: Restore the flash-attn kernels
+        run: script/flash-attn-cache.sh restore
       - name: cargo check --features cuda (sccache escalation)
         run: |
           # act launches the step shell without /etc/profile, so the
@@ -338,6 +346,8 @@ jobs:
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_SYSTEM: /dev/null
           GIT_CONFIG_COUNT: "0"
+      - name: Save the flash-attn kernels
+        run: script/flash-attn-cache.sh save
 
   srpm-cortex:
     name: Build cortex SRPM

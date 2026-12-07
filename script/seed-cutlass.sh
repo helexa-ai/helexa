@@ -64,10 +64,13 @@ CACHE_ROOT="${CUDAFORGE_HOME:-$HOME/.cudaforge}/git/checkouts"
 
 # The commit is pinned in candle-flash-attn, not here — read it from the
 # source cargo actually resolved, so this cannot drift from the candle pin.
-BUILD_RS=$(find "${CARGO_HOME:-$HOME/.cargo}/git/checkouts" \
-  -path '*/candle-flash-attn/build.rs' -print -quit 2>/dev/null)
+# The crate comes from crates.io unless a [patch] points candle at git, so
+# look in the registry as well as the git checkouts.
+BUILD_RS=$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" "${CARGO_HOME:-$HOME/.cargo}/git/checkouts" \
+  \( -path '*/candle-flash-attn/build.rs' -o -path '*/candle-flash-attn-[0-9]*/build.rs' \) \
+  -print -quit 2>/dev/null)
 if [[ -z "${BUILD_RS}" ]]; then
-  echo "seed-cutlass: candle-flash-attn not in the cargo git checkouts yet;" >&2
+  echo "seed-cutlass: candle-flash-attn not in the cargo registry or git checkouts yet;" >&2
   echo "              run 'cargo fetch' before this step. Skipping." >&2
   exit 0
 fi

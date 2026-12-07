@@ -565,6 +565,12 @@ jobs:
             cargo_features: "cuda cudnn flash-attn strata-kernels"
     runs-on: ${{ matrix.runner }}
     env:
+      # Fixed paths for script/flash-attn-cache.sh: cudaforge matches its
+      # cache by absolute path. Each job runs in a container of its own,
+      # so a fixed path is never shared. Unused by flavours without
+      # flash-attn.
+      CANDLE_FLASH_ATTN_BUILD_DIR: /var/tmp/candle-flash-attn-sm${{ matrix.compute_cap }}
+      CUDAFORGE_HOME: /var/tmp/cudaforge
       SCCACHE_BUCKET: sccache
       SCCACHE_ENDPOINT: http://caveman.hanzalova.internal:9000
       SCCACHE_REGION: auto
@@ -603,6 +609,12 @@ jobs:
         run: |
           cargo fetch || true
           script/seed-cutlass.sh
+      # candle-flash-attn's kernels are kept between jobs per compute cap
+      # (script/flash-attn-cache.sh); without them they are most of the
+      # build.
+      - name: Restore the flash-attn kernels
+        if: contains(matrix.cargo_features, 'flash-attn')
+        run: script/flash-attn-cache.sh restore
       - name: Build neuron with CUDA (${{ matrix.flavour }})
         run: |
           export PATH="${{ matrix.cuda_home }}/bin:${PATH}"
@@ -627,6 +639,9 @@ jobs:
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_SYSTEM: /dev/null
           GIT_CONFIG_COUNT: "0"
+      - name: Save the flash-attn kernels
+        if: contains(matrix.cargo_features, 'flash-attn')
+        run: script/flash-attn-cache.sh save
 
       - name: Stage binary
         run: |
