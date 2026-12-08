@@ -92,6 +92,7 @@ impl PrefillGdn {
         r: u64,
         t: usize,
         cut: Option<(usize, &mut GdnState)>,
+        next_norm: Option<u64>,
     ) -> Result<()> {
         ensure!(
             t > 0 && t <= self.cap,
@@ -245,6 +246,6 @@ impl PrefillGdn {
         // ---- out, and the hyper-connection write
         dequant_q8_0(w.out.address(), v * n, wq, stream)?;
         gemm(device, Elem::F16, address(&self.y16), wq, hc.bo(), t, n, v)?;
-        hc.write(device, s, r, t)
+        hc.write(device, s, r, t, next_norm)
     }
 }

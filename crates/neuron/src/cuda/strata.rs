@@ -701,6 +701,37 @@ unsafe extern "C" {
         t: i64,
         stream: *mut c_void,
     ) -> i32;
+    /// `neuron_prefill_gr_write`, then `neuron_prefill_gr_norm_rs` of the
+    /// next half (`w_norm_next`) over the rows written: the same bits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn neuron_prefill_gr_write_norm_rs(
+        r: *mut f32,
+        bo: *const f32,
+        inj: *const f32,
+        inj_ld: i64,
+        w_norm_next: *const f32,
+        eps: f32,
+        rs: *mut f32,
+        xn16: *mut u16,
+        t: i64,
+        stream: *mut c_void,
+    ) -> i32;
+    /// The read's up projection with `neuron_prefill_gr_mix_r` as its
+    /// epilogue; `*launched` is 0 where the card cannot run it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn neuron_prefill_gr_upmix(
+        lo16: *const u16,
+        w_up: *const u16,
+        r: *const f32,
+        rs: *const f32,
+        w_norm: *const f32,
+        mixed: *mut f32,
+        mixed16: *mut u16,
+        mixed_h: *mut u16,
+        t: i64,
+        stream: *mut c_void,
+        launched: *mut i32,
+    ) -> i32;
     pub fn neuron_prefill_gdn_gates(
         ab: *const f32,
         dt: *const f32,

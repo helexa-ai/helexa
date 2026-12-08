@@ -393,6 +393,25 @@ int neuron_prefill_gr_write(float* R, const float* bo, const float* inj, int64_t
     return guarded([&] { pf::gr_write(R, bo, inj, inj_ld, T, stream); });
 }
 
+// gr_write, then the next half's gr_norm_rs over the rows just written:
+// the same bits as the two, without reading R back.
+int neuron_prefill_gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld,
+                                    const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T,
+                                    void* stream) {
+    return guarded([&] { pf::gr_write_norm_rs(R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, T, stream); });
+}
+
+// The up projection with gr_mix_r as its epilogue, `gated` never
+// written. `*launched` is 0 when the card cannot run it (before sm_80),
+// and nothing was queued.
+int neuron_prefill_gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs,
+                            const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T,
+                            void* stream, int* launched) {
+    return guarded([&] {
+        *launched = pf::gr_upmix(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream) ? 1 : 0;
+    });
+}
+
 int neuron_prefill_gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T,
                              void* stream) {
     return guarded([&] { pf::gdn_gates(ab, dt, ssm_a, gate, beta, T, stream); });

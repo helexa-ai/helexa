@@ -136,6 +136,7 @@ impl PrefillQsa {
         r: u64,
         pos0: usize,
         t: usize,
+        next_norm: Option<u64>,
     ) -> Result<()> {
         ensure!(
             t > 0 && t <= self.cap,
@@ -392,6 +393,6 @@ impl PrefillQsa {
             n,
             qw,
         )?;
-        hc.write(device, s, r, t)
+        hc.write(device, s, r, t, next_norm)
     }
 }
