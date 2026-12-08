@@ -51,7 +51,9 @@ use neuron::harness::arch::qwen4_exp::engine::decoder::NativeDecoder;
 use neuron::harness::arch::qwen4_exp::engine::weights::Gguf;
 use neuron::harness::arch::qwen4_exp::gguf_dense::{GgufDenseSource, Heads};
 use neuron::harness::arch::qwen4_exp::model::Qwen4ExpForCausalLM;
-use neuron::harness::arch::qwen4_exp::native_experts::{GgufExpertSource, NativeExpertFactory};
+use neuron::harness::arch::qwen4_exp::native_experts::{
+    CacheSize, GgufExpertSource, NativeExpertFactory,
+};
 
 fn softmax(x: &[f32]) -> Vec<f64> {
     let m = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -101,8 +103,10 @@ fn main() -> Result<()> {
         // NEURON_EXPERT_CACHE_MB, as served: a VRAM tier (filled from
         // NEURON_EXPERT_PROFILE) changes where experts are read, not what
         // they compute.
-        neuron::harness::arch::qwen3_5::expert_tier::configured_budget_mb(),
+        neuron::harness::arch::qwen3_5::expert_tier::configured_budget_mb()
+            .map_or(CacheSize::Off, CacheSize::Fixed),
     )?);
+    experts.fill()?;
     let dense_source = Arc::new(GgufDenseSource::open(
         gguf_path,
         &device,

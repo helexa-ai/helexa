@@ -38,6 +38,7 @@ pub mod config;
 pub mod decoder;
 #[cfg(any(test, feature = "strata-kernels"))]
 pub mod engine;
+pub mod expert_cache;
 pub mod full_attn;
 #[cfg(any(test, feature = "strata-kernels"))]
 pub mod gguf_dense;

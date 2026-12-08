@@ -240,6 +240,25 @@ impl<T> ExpertTier<T> {
         value
     }
 
+    /// Every expert of `block` the tier holds, without counting uses or
+    /// refreshing them.
+    pub fn entries(&self, block: u32) -> Vec<(u32, Arc<T>)> {
+        let state = self.state.lock().expect("expert tier lock");
+        state
+            .lru
+            .entries
+            .iter()
+            .filter(|((b, _), _)| *b == block)
+            .map(|(&(_, e), entry)| (e, entry.value.clone()))
+            .collect()
+    }
+
+    /// Whether the expert is held, without counting a use or refreshing it.
+    pub fn contains(&self, block: u32, expert: u32) -> bool {
+        let state = self.state.lock().expect("expert tier lock");
+        state.lru.entries.contains_key(&(block, expert))
+    }
+
     /// The experts of `block` the tier holds, in no particular order.
     pub fn held(&self, block: u32) -> Vec<u32> {
         let state = self.state.lock().expect("expert tier lock");
@@ -265,6 +284,17 @@ impl<T> ExpertTier<T> {
         state.evictions += 1;
         account(entry.bytes, 0);
         true
+    }
+
+    /// Moves the byte budget. A smaller one evicts the oldest experts
+    /// until what is held fits.
+    pub fn set_capacity(&self, capacity_bytes: u64) {
+        let mut state = self.state.lock().expect("expert tier lock");
+        state.lru.capacity = capacity_bytes;
+        let before = state.lru.used;
+        let evicted = state.lru.make_room(0);
+        state.evictions += evicted;
+        account(before, state.lru.used);
     }
 
     /// The byte budget.
@@ -298,6 +328,23 @@ impl<T> Drop for ExpertTier<T> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn a_smaller_budget_evicts_the_oldest() {
+        let tier = ExpertTier::new(30);
+        for e in 0..3 {
+            tier.get_or_load(0, e, 10, || Ok::<_, ()>(e)).unwrap();
+        }
+        tier.touch(0, 0);
+        tier.set_capacity(20);
+        let mut held = tier.held(0);
+        held.sort_unstable();
+        assert_eq!(held, vec![0, 2], "expert 1 was the least recently used");
+        assert_eq!(tier.capacity_bytes(), 20);
+        tier.set_capacity(40);
+        tier.get_or_load(0, 5, 20, || Ok::<_, ()>(5)).unwrap();
+        assert_eq!(tier.held(0).len(), 3, "a larger budget evicts nothing");
+    }
 
     fn fetch(tier: &ExpertTier<u32>, expert: u32, bytes: u64, loads: &Cell<u32>) -> u32 {
         *tier

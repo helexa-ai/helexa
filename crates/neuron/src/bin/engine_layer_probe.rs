@@ -359,7 +359,9 @@ fn run_moe(
     steps: usize,
 ) -> Result<()> {
     use neuron::harness::arch::qwen4_exp::engine::moe;
-    use neuron::harness::arch::qwen4_exp::native_experts::{GgufExpertSource, NativeExpertFactory};
+    use neuron::harness::arch::qwen4_exp::native_experts::{
+        CacheSize, GgufExpertSource, NativeExpertFactory,
+    };
     use std::sync::Arc;
 
     if std::env::var("NEURON_EXPERT_DEVICE_ROUTING").as_deref() != Ok("1") {
@@ -377,7 +379,7 @@ fn run_moe(
         text.num_experts,
         text.hidden_size,
         text.moe_intermediate_size,
-        None,
+        CacheSize::Off,
     )?);
     let dense: Arc<dyn LinearSource> = Arc::new(dense);
     let opts = neuron::harness::arch::qwen4_exp::LoadOptions {
@@ -503,7 +505,9 @@ fn run_moe_prefill(
     tokens: usize,
 ) -> Result<()> {
     use neuron::harness::arch::qwen4_exp::engine::{moe, prefill_moe};
-    use neuron::harness::arch::qwen4_exp::native_experts::{GgufExpertSource, NativeExpertFactory};
+    use neuron::harness::arch::qwen4_exp::native_experts::{
+        CacheSize, GgufExpertSource, NativeExpertFactory,
+    };
     use std::sync::Arc;
 
     if std::env::var("NEURON_EXPERT_DEVICE_ROUTING").as_deref() != Ok("1") {
@@ -524,8 +528,9 @@ fn run_moe_prefill(
         text.num_experts,
         text.hidden_size,
         text.moe_intermediate_size,
-        tier_mb,
+        tier_mb.map_or(CacheSize::Off, CacheSize::Fixed),
     )?);
+    experts.fill()?;
     let dense: Arc<dyn LinearSource> = Arc::new(dense);
     let opts = neuron::harness::arch::qwen4_exp::LoadOptions {
         quant: None,
