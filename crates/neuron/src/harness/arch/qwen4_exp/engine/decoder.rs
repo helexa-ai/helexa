@@ -128,8 +128,8 @@ pub struct NativeDecoder {
     host_step: HostStep,
     vocab: usize,
     prefill: Option<Prefill>,
-    /// The last prompt buffers' size: `(cap, bytes)`, which the next
-    /// prompt's borrowing is estimated from (#433).
+    /// The last prompt buffers' size besides the ring: `(cap, bytes)`,
+    /// which the next prompt's borrowing is estimated from (#433).
     prefill_bytes: Option<(usize, u64)>,
     /// An image prompt's M-RoPE positions, `[max_len][3]` (t, h, w),
     /// allocated by the first one.
@@ -681,6 +681,21 @@ impl NativeDecoder {
         Ok(())
     }
 
+    /// Moves the embedding into mapped host memory (#433), returning the
+    /// bytes it held on the card. A step reads one row of it and a
+    /// prompt a row per token, which the bus carries in microseconds and
+    /// milliseconds; the 1.3 GB it held on the card hold experts instead.
+    /// Before the first step: a captured graph holds the old address.
+    pub fn embedding_to_host(&mut self) -> Result<u64> {
+        ensure!(
+            self.graph.is_none(),
+            "the embedding moves before a step is captured"
+        );
+        let bytes = self.embed.bytes()? as u64;
+        self.embed = self.embed.to_mapped_host(&self.device)?;
+        Ok(bytes)
+    }
+
     /// Refills what [`Self::borrow`] took, when no prompt followed it.
     pub fn give_back(&self) -> Result<()> {
         self.experts.restore().context("refill the expert cache")
@@ -704,15 +719,18 @@ impl NativeDecoder {
         // as it runs (cuBLAS workspaces, the logits).
         const MARGIN: u64 = 512 << 20;
         const MORE: u64 = 1 << 30;
-        let ring = (Self::ring_slots() * self.experts.max_blob_bytes().div_ceil(256) * 256) as u64;
+        let slot = (self.experts.max_blob_bytes().div_ceil(256) * 256) as u64;
         let per_token = match self.prefill_bytes {
-            Some((c, bytes)) if c >= 1024 => bytes.saturating_sub(ring) / c as u64,
+            Some((c, bytes)) if c >= 1024 => bytes / c as u64,
             // 16k tokens took 6.4 GB besides the ring on Qwen3.8-Flash-Next.
             _ => 400 << 10,
         };
-        let need = ring + per_token * cap as u64 + MARGIN;
+        let buffers = per_token * cap as u64 + MARGIN;
         let started = std::time::Instant::now();
         let mut free = self.free_bytes()?;
+        let ring_slots = self.ring_slots(cap, buffers.saturating_sub(free) / slot.max(1));
+        let ring = ring_slots as u64 * slot;
+        let need = ring + buffers;
         let mut lent = 0;
         if need > free {
             lent = self.experts.lend(need - free)?;
@@ -721,13 +739,15 @@ impl NativeDecoder {
         let lent_at = started.elapsed();
         let mut tries = 0;
         loop {
-            match self.prefill_buffers(cap) {
+            match self.prefill_buffers(cap, ring_slots) {
                 Ok(p) => {
                     let after = self.free_bytes()?;
-                    self.prefill_bytes = Some((cap, free.saturating_sub(after)));
+                    self.prefill_bytes =
+                        Some((cap, free.saturating_sub(after).saturating_sub(ring)));
                     if lent > 0 {
                         tracing::info!(
                             cap,
+                            ring_slots,
                             need_mb = need >> 20,
                             lent_mb = lent >> 20,
                             lend_ms = lent_at.as_millis() as u64,
@@ -752,22 +772,31 @@ impl NativeDecoder {
         }
     }
 
-    /// Expert slots the prompt path streams through. Each layer's MoE
-    /// block queues the next layer's copies here (`PrefillMoe::prefetch`),
-    /// so the ring should hold a layer's streamed experts: on a 5090 with
-    /// a 7 GB tier and a peer card that is ~230, and 256 slots (~900 MB
-    /// at UD-IQ4_XS's largest blob) let a 16k chunk's copies run through
-    /// the next layer's mixer instead of stopping at 128 slots and
-    /// stalling its experts. Short chunks prefetch less of it.
-    fn ring_slots() -> usize {
-        std::env::var("NEURON_PREFILL_RING")
+    /// Expert slots the prompt path streams through, for a chunk of `cap`
+    /// tokens when `lending` more slots are about to be lent from the
+    /// cache. Each layer's MoE block queues the next layer's copies here
+    /// (`PrefillMoe::prefetch`), so the ring should hold a layer's
+    /// streamed experts: the experts a chunk routes to that are not on
+    /// the card. With fewer slots the copies stop partway through and
+    /// the layer's experts wait for them; more slots are taken from the
+    /// cache and stream back as misses. One 5090 at 16k tokens misses
+    /// ~380 experts a layer: 256 slots took 2.12 s, 384 to 768 took
+    /// 1.88 to 1.92 s. A quarter over the estimate stays on that plateau.
+    fn ring_slots(&self, cap: usize, lending: u64) -> usize {
+        if let Some(n) = std::env::var("NEURON_PREFILL_RING")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(256)
+        {
+            return n;
+        }
+        let resident = (self.experts.resident_per_layer()
+            - lending as f64 / self.layers.len().max(1) as f64)
+            .max(0.0);
+        let misses = (expected_distinct(self.m.experts, self.m.k, cap) - resident).max(0.0);
+        ((misses * 1.25).ceil() as usize).clamp(64, self.m.experts.max(64))
     }
 
-    fn prefill_buffers(&self, cap: usize) -> Result<Prefill> {
-        let ring = Self::ring_slots();
+    fn prefill_buffers(&self, cap: usize, ring: usize) -> Result<Prefill> {
         let d = &self.device;
         // Measured by carving an empty region, then carved for real.
         let shared_bytes = {
@@ -1170,4 +1199,36 @@ where
         )),
         shape,
     )))
+}
+
+/// How many of `experts` a chunk of `tokens` routes to at least once,
+/// each token picking `k` of them, if every expert were equally likely.
+fn expected_distinct(experts: usize, k: usize, tokens: usize) -> f64 {
+    if experts == 0 {
+        return 0.0;
+    }
+    let e = experts as f64;
+    let miss = (1.0 - (k.min(experts) as f64) / e).powf(tokens as f64);
+    e * (1.0 - miss)
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::expected_distinct;
+
+    #[test]
+    fn a_long_chunk_routes_to_every_expert() {
+        assert!((expected_distinct(512, 10, 16_384) - 512.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn one_token_routes_to_k_experts() {
+        assert!((expected_distinct(512, 10, 1) - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_short_chunk_routes_to_fewer() {
+        let d = expected_distinct(512, 10, 64);
+        assert!(d > 300.0 && d < 400.0, "{d}");
+    }
 }

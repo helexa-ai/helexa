@@ -1392,6 +1392,30 @@ impl GgufExpertSource {
         self.layers.iter().map(|l| l.blob_bytes).max().unwrap_or(0)
     }
 
+    /// How many experts a layer has on the card on average, in the cache
+    /// or on the peer: the ones a prompt does not stream.
+    pub fn resident_per_layer(&self) -> f64 {
+        let layers = self.layers.len();
+        if layers == 0 {
+            return 0.0;
+        }
+        let cached: usize = self
+            .cache
+            .as_ref()
+            .map_or(0, |c| (0..layers).map(|l| c.held(l).len()).sum());
+        let peer: usize = match (self.peer.get(), &self.routing) {
+            (Some(_), Some(routing)) => (0..layers)
+                .map(|l| {
+                    (0..routing.experts)
+                        .filter(|&e| self.peer_holds(l, e))
+                        .count()
+                })
+                .sum(),
+            _ => 0,
+        };
+        (cached + peer) as f64 / layers as f64
+    }
+
     /// Points `layer`/`expert`'s table entry at `address` (queued on
     /// `stream`), and returns how to point it back. `None` without device
     /// routing.

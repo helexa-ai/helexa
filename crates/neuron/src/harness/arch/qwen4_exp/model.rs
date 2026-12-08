@@ -136,7 +136,8 @@ impl NGramEmbedding {
 }
 
 pub struct Qwen4ExpForCausalLM {
-    embed_tokens: Embedding,
+    /// `None` once the native engine holds the only copy (#433).
+    embed_tokens: Option<Embedding>,
     layers: Vec<DecoderLayer>,
     /// `hyper_connection_mixer` — `use_combine = false`, so it collapses
     /// rather than scatters, and there is no final norm beside it.
@@ -347,7 +348,7 @@ impl Qwen4ExpForCausalLM {
         .context("load 'lm_head.weight'")?;
 
         Ok(Self {
-            embed_tokens,
+            embed_tokens: Some(embed_tokens),
             layers,
             mixer,
             lm_head,
@@ -448,7 +449,7 @@ impl Qwen4ExpForCausalLM {
             return None;
         };
         Some(super::engine::decoder::SharedWeights {
-            embed: self.embed_tokens.embeddings().clone(),
+            embed: self.embed_tokens.as_ref()?.embeddings().clone(),
             head: head.weight().clone(),
         })
     }
@@ -510,6 +511,14 @@ impl Qwen4ExpForCausalLM {
         native.only = true;
         native.active = false;
         self.layers = Vec::new();
+        // Nothing but the engine reads the embedding now, and it reads
+        // it from host memory: candle's copy on the card goes (#433).
+        let moved = native.decoder.embedding_to_host()?;
+        self.embed_tokens = None;
+        tracing::info!(
+            mb = moved >> 20,
+            "embedding moved to mapped host memory for the native engine"
+        );
         Ok(())
     }
 
@@ -1244,7 +1253,7 @@ impl Qwen4ExpForCausalLM {
         // Four identical streams — the residual this architecture
         // carries between layers, not one.
         let mut probe = PhaseProbe::new(&self.device);
-        let mut x = self.embed_tokens.forward(input_ids)?;
+        let mut x = self.embed_tokens()?.forward(input_ids)?;
         let (position_ids, image) = match images {
             Some((p, i)) => (Some(p), i),
             None => (None, None),
@@ -1438,7 +1447,13 @@ impl Qwen4ExpForCausalLM {
     /// (`mtp_use_dedicated_embeddings: false`) but does not own it, so
     /// the speculative loop borrows it from the target model.
     pub fn embed(&self, input_ids: &Tensor) -> Result<Tensor> {
-        Ok(self.embed_tokens.forward(input_ids)?)
+        Ok(self.embed_tokens()?.forward(input_ids)?)
+    }
+
+    fn embed_tokens(&self) -> Result<&Embedding> {
+        self.embed_tokens
+            .as_ref()
+            .context("the embedding was handed to the native engine (NEURON_NATIVE_ONLY)")
     }
 
     pub fn clear_kv_cache(&mut self) -> Result<()> {
