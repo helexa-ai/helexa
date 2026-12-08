@@ -92,7 +92,6 @@ struct Prefill {
     /// The chunk's residual, `[t][hc * n_embd]`.
     r: CudaSlice<f32>,
     ids: CudaSlice<i32>,
-    emb: CudaSlice<f32>,
 }
 
 /// Pinned host memory the step inputs are copied from.
@@ -147,9 +146,10 @@ pub struct NativeDecoder {
     host_step: HostStep,
     vocab: usize,
     prefill: Option<Prefill>,
-    /// The last prompt buffers' size besides the ring: `(cap, bytes)`,
-    /// which the next prompt's borrowing is estimated from (#433).
-    prefill_bytes: Option<(usize, u64)>,
+    /// Prompt buffers' sizes besides the ring, `(cap, bytes)` by `cap`:
+    /// measured at load ([`Self::calibrate_prefill`]) and by each prompt
+    /// since. A prompt's borrowing is interpolated from them (#433).
+    prefill_sizes: Vec<(usize, u64)>,
     /// An image prompt's M-RoPE positions, `[max_len][3]` (t, h, w),
     /// allocated by the first one.
     mrope: Option<CudaSlice<i32>>,
@@ -206,6 +206,38 @@ impl Drop for MropeInstalled {
 fn row_bytes(ggml_type: u32, n: u64) -> usize {
     // SAFETY: a pure function of its arguments.
     unsafe { ffi::neuron_strata_row_bytes(ggml_type as i32, n as i64) }
+}
+
+/// Records that prompt buffers for `cap` tokens took `bytes`.
+fn note_prefill_size(sizes: &mut Vec<(usize, u64)>, cap: usize, bytes: u64) {
+    match sizes.binary_search_by_key(&cap, |&(c, _)| c) {
+        Ok(i) => sizes[i].1 = bytes,
+        Err(i) => sizes.insert(i, (cap, bytes)),
+    }
+}
+
+/// The bytes prompt buffers for `cap` tokens take, besides the ring:
+/// linear between the measured sizes either side, along the nearest two
+/// beyond them, and per token from the one size there is.
+fn prefill_estimate(sizes: &[(usize, u64)], cap: usize) -> u64 {
+    // 16k tokens took 6.4 GB besides the ring on Qwen3.8-Flash-Next.
+    const UNMEASURED_PER_TOKEN: u64 = 400 << 10;
+    let line = |(c0, b0): (usize, u64), (c1, b1): (usize, u64)| {
+        let slope = (b1 as f64 - b0 as f64) / (c1 as f64 - c0 as f64);
+        (b0 as f64 + slope * (cap as f64 - c0 as f64)).max(0.0) as u64
+    };
+    match sizes {
+        [] => UNMEASURED_PER_TOKEN * cap as u64,
+        [(c, b)] => b * cap as u64 / (*c).max(1) as u64,
+        _ => {
+            let i = sizes.partition_point(|&(c, _)| c < cap);
+            if sizes.get(i).is_some_and(|&(c, _)| c == cap) {
+                return sizes[i].1;
+            }
+            let i = i.clamp(1, sizes.len() - 1);
+            line(sizes[i - 1], sizes[i])
+        }
+    }
 }
 
 impl NativeDecoder {
@@ -336,7 +368,7 @@ impl NativeDecoder {
             vocab: cfg.vocab_size,
             prefill: None,
             cut: None,
-            prefill_bytes: None,
+            prefill_sizes: Vec::new(),
             mrope: None,
             ple: PleNative::load(gguf, ple_layers[0], &s)?,
             ple_layer: ple_layers[0],
@@ -856,9 +888,9 @@ impl NativeDecoder {
     }
 
     /// The prompt buffers for `cap` tokens, borrowing from the expert
-    /// cache what the card lacks (#433). How much is estimated from the
-    /// last prompt's buffers; one that still runs out of memory borrows
-    /// more and tries again.
+    /// cache what the card lacks (#433). How much is interpolated from
+    /// the sizes measured so far; one that still runs out of memory
+    /// borrows more and tries again.
     fn prefill_buffers_borrowed(&mut self, cap: usize) -> Result<Prefill> {
         // What the buffers take, plus room for the work a chunk allocates
         // as it runs (cuBLAS workspaces, the logits).
@@ -868,12 +900,7 @@ impl NativeDecoder {
         // while a retry costs milliseconds.
         const MORE: u64 = 256 << 20;
         let slot = (self.experts.max_blob_bytes().div_ceil(256) * 256) as u64;
-        let per_token = match self.prefill_bytes {
-            Some((c, bytes)) if c >= 1024 => bytes / c as u64,
-            // 16k tokens took 6.4 GB besides the ring on Qwen3.8-Flash-Next.
-            _ => 400 << 10,
-        };
-        let buffers = per_token * cap as u64 + MARGIN;
+        let buffers = prefill_estimate(&self.prefill_sizes, cap) + MARGIN;
         let started = std::time::Instant::now();
         let (high, now) =
             crate::harness::arch::qwen4_exp::native_experts::pool_high_water(&self.device)?;
@@ -898,8 +925,11 @@ impl NativeDecoder {
             match self.prefill_buffers(cap, ring_slots) {
                 Ok(p) => {
                     let after = self.free_bytes()?;
-                    self.prefill_bytes =
-                        Some((cap, free.saturating_sub(after).saturating_sub(ring)));
+                    note_prefill_size(
+                        &mut self.prefill_sizes,
+                        cap,
+                        free.saturating_sub(after).saturating_sub(ring),
+                    );
                     if lent > 0 {
                         tracing::info!(
                             cap,
@@ -926,6 +956,30 @@ impl NativeDecoder {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// Measures the prompt buffers at a few chunk sizes up to `max_cap`,
+    /// before the expert cache fills the card, so that a prompt borrows
+    /// what its buffers take rather than an extrapolation from smaller
+    /// ones: a 16k chunk scaled from 4k ones fell ~6% short, and each
+    /// retry after an out-of-memory costs a failed allocation.
+    pub fn calibrate_prefill(&mut self, max_cap: usize) -> Result<()> {
+        ensure!(self.prefill.is_none(), "calibrating with buffers live");
+        let slot = (self.experts.max_blob_bytes().div_ceil(256) * 256) as u64;
+        let mut caps = vec![64, 1024, max_cap.max(64)];
+        caps.sort_unstable();
+        caps.dedup();
+        caps.retain(|&c| c <= max_cap.max(64));
+        for cap in caps {
+            let before = self.free_bytes()?;
+            let buffers = self.prefill_buffers(cap, 2)?;
+            let after = self.free_bytes()?;
+            drop(buffers);
+            let bytes = before.saturating_sub(after).saturating_sub(2 * slot);
+            note_prefill_size(&mut self.prefill_sizes, cap, bytes);
+            tracing::debug!(cap, mb = bytes >> 20, "prompt buffers measured");
+        }
+        Ok(())
     }
 
     /// Expert slots the prompt path streams through, for a chunk of `cap`
@@ -979,7 +1033,6 @@ impl NativeDecoder {
             _shared: shared,
             r: d.alloc_zeros::<f32>(cap * self.s.hc * self.s.n_embd)?,
             ids: d.alloc_zeros::<i32>(cap)?,
-            emb: d.alloc_zeros::<f32>(cap * self.s.n_embd)?,
         })
     }
 
@@ -999,8 +1052,11 @@ impl NativeDecoder {
             let host: Vec<i32> = ids.iter().map(|&i| i as i32).collect();
             self.device.memcpy_htod(&host, &mut p.ids.slice_mut(..t))?;
             let r = address(&p.r);
+            // The embedding rows go into the MoE output buffer, which
+            // nothing reads before the first layer's mixer writes it: dead
+            // once broadcast into the streams, as in Strata's prompt path.
             // SAFETY: the table holds `vocab` rows; `ids` holds `t` device
-            // ids, `emb` room for `t` rows and `r` for `t` residual rows.
+            // ids, `bo` room for `t` rows and `r` for `t` residual rows.
             // The image rows hold one row per image token of the prompt
             // (checked in `prefill_with_images`), and `img.at` is this
             // chunk's first, so each run's copy stays inside both.
@@ -1017,7 +1073,7 @@ impl NativeDecoder {
                         address(&p.ids) as *const i32,
                         t as i64,
                         s.n_embd as i64,
-                        address(&p.emb) as *mut f32,
+                        p.hc.bo() as *mut f32,
                         stream,
                     ),
                     "embedding",
@@ -1035,7 +1091,7 @@ impl NativeDecoder {
                         let run = ids[i..].iter().take_while(|&&x| x == img.token_id).count();
                         check(
                             ffi::neuron_prefill_copy(
-                                (address(&p.emb) + i as u64 * row) as *mut c_void,
+                                (p.hc.bo() + i as u64 * row) as *mut c_void,
                                 next as *const c_void,
                                 run as u64 * row,
                                 stream,
@@ -1048,7 +1104,7 @@ impl NativeDecoder {
                 }
                 check(
                     ffi::neuron_prefill_gr_broadcast(
-                        address(&p.emb) as *const f32,
+                        p.hc.bo() as *const f32,
                         r as *mut f32,
                         t as i64,
                         stream,
@@ -1412,6 +1468,49 @@ fn expected_distinct(experts: usize, k: usize, tokens: usize) -> f64 {
     let e = experts as f64;
     let miss = (1.0 - (k.min(experts) as f64) / e).powf(tokens as f64);
     e * (1.0 - miss)
+}
+
+#[cfg(test)]
+mod prefill_size_tests {
+    use super::{note_prefill_size, prefill_estimate};
+
+    fn sizes() -> Vec<(usize, u64)> {
+        let mut s = Vec::new();
+        // Out of order, and with a fixed part: 100 + 3 per token.
+        note_prefill_size(&mut s, 16_384, 100 + 3 * 16_384);
+        note_prefill_size(&mut s, 64, 100 + 3 * 64);
+        note_prefill_size(&mut s, 1024, 100 + 3 * 1024);
+        s
+    }
+
+    #[test]
+    fn a_measured_size_is_returned_as_measured() {
+        assert_eq!(prefill_estimate(&sizes(), 1024), 100 + 3 * 1024);
+    }
+
+    #[test]
+    fn between_sizes_is_interpolated() {
+        assert_eq!(prefill_estimate(&sizes(), 4053), 100 + 3 * 4053);
+    }
+
+    #[test]
+    fn beyond_the_sizes_follows_the_nearest_two() {
+        assert_eq!(prefill_estimate(&sizes(), 20_000), 100 + 3 * 20_000);
+        assert_eq!(prefill_estimate(&sizes(), 32), 100 + 3 * 32);
+    }
+
+    #[test]
+    fn a_new_measurement_replaces_the_old() {
+        let mut s = sizes();
+        note_prefill_size(&mut s, 1024, 7);
+        assert_eq!(s.len(), 3);
+        assert_eq!(prefill_estimate(&s, 1024), 7);
+    }
+
+    #[test]
+    fn one_size_scales_per_token() {
+        assert_eq!(prefill_estimate(&[(1000, 4000)], 2000), 8000);
+    }
 }
 
 #[cfg(test)]

@@ -412,6 +412,15 @@ int neuron_prefill_gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const fl
     });
 }
 
+// Whether `neuron_prefill_gr_upmix` launches on the current device (sm_80+).
+int neuron_prefill_gr_upmix_supported() {
+    int dev = 0, major = 0;
+    const bool ok = cudaGetDevice(&dev) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 8;
+    cudaGetLastError();
+    return ok ? 1 : 0;
+}
+
 int neuron_prefill_gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T,
                              void* stream) {
     return guarded([&] { pf::gdn_gates(ab, dt, ssm_a, gate, beta, T, stream); });

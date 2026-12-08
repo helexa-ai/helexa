@@ -55,6 +55,9 @@ pub struct ChunkHc {
     lo: CudaSlice<f32>,
     lo16: CudaSlice<u16>,
     gated: CudaSlice<f32>,
+    /// Rows `gated` holds: the chunk's, or with the fused read only
+    /// those of a chunk too short for it.
+    gated_rows: usize,
     inj: CudaSlice<f32>,
     mixed: CudaSlice<f32>,
     mixed16: CudaSlice<u16>,
@@ -76,20 +79,27 @@ impl ChunkHc {
         );
         let wide = s.hc * s.n_embd;
         let n = s.n_embd;
+        let fused = std::env::var("NEURON_HC_FUSED").as_deref() != Ok("0");
+        // SAFETY: a query of the current device.
+        let upmix = fused && unsafe { ffi::neuron_prefill_gr_upmix_supported() } == 1;
+        // The up projection's product, which the fused read never writes:
+        // only chunks below its threshold need it.
+        let gated_rows = if upmix { cap.min(UPMIX_MIN_T - 1) } else { cap };
         Ok(Self {
             cap,
             rs: device.alloc_zeros(cap * s.hc)?,
             xn16: device.alloc_zeros(cap * wide)?,
             lo: device.alloc_zeros(cap * s.hc_lr)?,
             lo16: device.alloc_zeros(cap * s.hc_lr)?,
-            gated: device.alloc_zeros(cap * wide)?,
+            gated: device.alloc_zeros(gated_rows * wide)?,
+            gated_rows,
             inj: device.alloc_zeros(cap * s.hc)?,
             mixed: device.alloc_zeros(cap * n)?,
             mixed16: device.alloc_zeros(cap * n)?,
             mixed_h: device.alloc_zeros(cap * n)?,
             bo: device.alloc_zeros(cap * n)?,
             normed: None,
-            fused: std::env::var("NEURON_HC_FUSED").as_deref() != Ok("0"),
+            fused,
         })
     }
 
@@ -203,6 +213,10 @@ impl ChunkHc {
                     return Ok(());
                 }
             }
+            ensure!(
+                t <= self.gated_rows,
+                "the fused hyper-connection read did not launch for {t} rows"
+            );
             gemm(
                 device,
                 Elem::Bf16,

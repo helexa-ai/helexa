@@ -1714,6 +1714,14 @@ impl Qwen4ExpForCausalLM {
         }
         const PROMPT: usize = 16;
         let started = std::time::Instant::now();
+        if let Some(native) = self.native.as_mut()
+            && let Some(chunk) = native.prefill_chunk
+        {
+            native
+                .decoder
+                .calibrate_prefill(chunk)
+                .context("measure the prompt buffers")?;
+        }
         self.forward(&Tensor::new(&[[1u32; PROMPT]], &self.device)?, 0)
             .context("warm-up prompt")?;
         self.forward(&Tensor::new(&[[1u32]], &self.device)?, PROMPT)

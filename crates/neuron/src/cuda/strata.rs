@@ -730,6 +730,8 @@ unsafe extern "C" {
     /// The read's up projection with `neuron_prefill_gr_mix_r` as its
     /// epilogue; `*launched` is 0 where the card cannot run it.
     #[allow(clippy::too_many_arguments)]
+    /// 1 when `neuron_prefill_gr_upmix` launches on the current device.
+    pub fn neuron_prefill_gr_upmix_supported() -> i32;
     pub fn neuron_prefill_gr_upmix(
         lo16: *const u16,
         w_up: *const u16,
