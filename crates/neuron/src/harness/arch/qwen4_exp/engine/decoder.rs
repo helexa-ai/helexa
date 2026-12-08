@@ -1051,6 +1051,9 @@ impl NativeDecoder {
         let ran = (|| -> Result<()> {
             let host: Vec<i32> = ids.iter().map(|&i| i as i32).collect();
             self.device.memcpy_htod(&host, &mut p.ids.slice_mut(..t))?;
+            // Before any layer queues expert copies, which a later upload
+            // would wait behind.
+            p.qsa.upload_steps(&self.device, pos0, t)?;
             let r = address(&p.r);
             // The embedding rows go into the MoE output buffer, which
             // nothing reads before the first layer's mixer writes it: dead
