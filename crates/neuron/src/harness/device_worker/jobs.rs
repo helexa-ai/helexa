@@ -210,6 +210,23 @@ pub enum Job {
         offset: usize,
         reply: oneshot::Sender<Result<Vec<f32>>>,
     },
+    /// `ForwardLogits` over a prompt from `offset`, in one pass, keeping
+    /// what a prefix snapshot of its first `cut` cells needs (#433).
+    /// `None`: the model cannot, and the caller prefills the two parts
+    /// in turn. `SnapshotCut` takes the snapshot afterwards.
+    ForwardLogitsCut {
+        handle: ArchHandle,
+        tokens: Vec<u32>,
+        offset: usize,
+        cut: usize,
+        reply: oneshot::Sender<Result<Option<Vec<f32>>>>,
+    },
+    /// `SnapshotKv` of the cut `ForwardLogitsCut` kept, once the reply it
+    /// served is out: `None` when the sequence has changed since.
+    SnapshotCut {
+        handle: ArchHandle,
+        reply: oneshot::Sender<Result<Option<(KvSnapshotId, u64)>>>,
+    },
     /// Assemble stored per-sequence snapshots into one batched cache
     /// state and install it as the model's live state (#98). `seqs`
     /// pairs each snapshot id with its true token length; attention

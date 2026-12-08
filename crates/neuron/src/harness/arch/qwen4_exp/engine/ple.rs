@@ -30,6 +30,21 @@ use super::prefill_moe::{Elem, gemm};
 use super::weights::{DeviceTensor, GGML_Q8_0, Gguf};
 use crate::cuda::strata as ffi;
 
+/// Copies `history` into the cut's stash when the cut falls at `start`.
+fn keep_at(
+    device: &CudaDevice,
+    cut: &mut Option<(usize, &mut CudaSlice<f32>)>,
+    start: usize,
+    history: &CudaSlice<f32>,
+) -> Result<()> {
+    if let Some((k, stash)) = cut.as_mut()
+        && *k == start
+    {
+        device.cuda_stream().memcpy_dtod(history, *stash)?;
+    }
+    Ok(())
+}
+
 /// Rows of normalized history the dilated conv reaches back over.
 pub const HISTORY: usize = 9;
 
@@ -188,6 +203,7 @@ impl PleNative {
         t: usize,
         region: Region,
         stream: *mut c_void,
+        mut cut: Option<(usize, &mut CudaSlice<f32>)>,
     ) -> Result<()> {
         let (n, wide, hc) = (self.n_embd, self.wide, self.hc);
         if self.prompt_w.is_none() {
@@ -204,9 +220,17 @@ impl PleNative {
             "{} bytes of scratch hold no PLE token ({per_token} bytes each)",
             region.bytes
         );
+        // The history at a cut is a prefix snapshot's: batches stop there,
+        // and it is copied aside before the rest go on.
         let mut start = 0;
         while start < t {
-            let nb = batch.min(t - start);
+            keep_at(device, &mut cut, start, &self.history)?;
+            let mut nb = batch.min(t - start);
+            if let Some(&(k, _)) = cut.as_ref()
+                && k > start
+            {
+                nb = nb.min(k - start);
+            }
             let mut at = region.address;
             let mut carve = |bytes: usize| {
                 let p = at;
@@ -261,7 +285,24 @@ impl PleNative {
             )?;
             start += nb;
         }
+        keep_at(device, &mut cut, t, &self.history)?;
         Ok(())
+    }
+
+    /// The conv context in `history` (a copy of this block's) in candle's
+    /// form, `(1, channels, 9)` in `dtype`.
+    pub fn export_from(
+        &self,
+        device: &CudaDevice,
+        history: &CudaSlice<f32>,
+        dtype: DType,
+    ) -> Result<Tensor> {
+        Ok(super::decoder::tensor_of(device, history, (1, self.wide, HISTORY))?.to_dtype(dtype)?)
+    }
+
+    /// An empty copy of the conv context, to take one at a cut into.
+    pub fn alloc_history(&self, device: &CudaDevice) -> Result<CudaSlice<f32>> {
+        Ok(device.alloc_zeros::<f32>(self.history.len())?)
     }
 
     /// The block over the input already in `emb`.

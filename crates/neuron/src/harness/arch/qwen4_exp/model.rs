@@ -105,6 +105,15 @@ impl NGramEmbedding {
         self.carried = carried.to_vec();
     }
 
+    /// The ids batch row 0 would carry after `ids` more from `before`.
+    #[cfg(feature = "strata-kernels")]
+    fn carried_after(&self, before: &[Vec<i64>], ids: &[i64]) -> Vec<Vec<i64>> {
+        let mut history = before.first().cloned().unwrap_or_default();
+        history.extend_from_slice(ids);
+        let keep = self.hasher.context_len().min(history.len());
+        vec![history[history.len() - keep..].to_vec()]
+    }
+
     #[cfg(feature = "strata-kernels")]
     /// One decode token of batch row 0, on the host: hashes it against
     /// the carried ids and dequantises its rows into `out`
@@ -189,6 +198,9 @@ struct NativeDecode {
     /// only path, and whatever it cannot take is refused rather than
     /// handed to candle.
     only: bool,
+    /// The n-gram ids carried at the cut the decoder kept a state for
+    /// ([`Qwen4ExpForCausalLM::prefill_with_snapshot`]).
+    cut_carried: Option<Vec<Vec<i64>>>,
 }
 
 /// The vision tower and the device it runs on, which need not be the
@@ -507,6 +519,7 @@ impl Qwen4ExpForCausalLM {
             images: std::env::var("NEURON_NATIVE_PREFILL_IMAGES").as_deref() == Ok("1"),
             len: 0,
             only: false,
+            cut_carried: None,
         });
     }
 
@@ -773,6 +786,102 @@ impl Qwen4ExpForCausalLM {
         Ok(Tensor::from_vec(logits, (1, 1, vocab), &self.device)?)
     }
 
+    /// `input_ids` (a text prompt from `offset`) prefilled in one pass,
+    /// keeping what a prefix snapshot of its first `cut` cells needs
+    /// (#433), for a prefix cache that snapshots at a boundary short of
+    /// the prompt's end; [`Self::snapshot_at_cut`] takes the snapshot
+    /// later, off the path to the first token. `None` when this load
+    /// cannot (candle's layers serve it, or the prompt does not fit the
+    /// engine's prompt path), and the caller prefills the two parts in
+    /// turn.
+    #[cfg(feature = "strata-kernels")]
+    pub fn prefill_with_snapshot(
+        &mut self,
+        input_ids: &Tensor,
+        offset: usize,
+        cut: usize,
+    ) -> Result<Option<Tensor>> {
+        let Some(mut native) = self.native.take() else {
+            return Ok(None);
+        };
+        let out = self.prefill_cut_native(&mut native, input_ids, offset, cut);
+        self.native = Some(native);
+        out
+    }
+
+    #[cfg(feature = "strata-kernels")]
+    fn prefill_cut_native(
+        &mut self,
+        native: &mut NativeDecode,
+        input_ids: &Tensor,
+        offset: usize,
+        cut: usize,
+    ) -> Result<Option<Tensor>> {
+        let (batch, seq_len) = input_ids.dims2()?;
+        let Some(chunk) = native.prefill_chunk else {
+            return Ok(None);
+        };
+        if !native.only
+            || !native.enabled
+            || batch != 1
+            || cut <= offset
+            || cut >= offset + seq_len
+            || self.mrope.is_some()
+            || self.rope_delta != 0
+            || offset + seq_len > native.decoder.max_len()
+            || (offset > 0 && !(native.active && native.len == offset))
+        {
+            return Ok(None);
+        }
+        let dec = &mut native.decoder;
+        if offset == 0 {
+            dec.reset()?;
+        }
+        native.active = true;
+        native.cut_carried = None;
+        let ids = input_ids.flatten_all()?.to_vec1::<u32>()?;
+        let ids64: Vec<i64> = ids.iter().map(|&i| i64::from(i)).collect();
+        let ngram_layer = self
+            .ngram
+            .as_mut()
+            .context("the native engine needs a PLE layer")?;
+        let carried = ngram_layer.carried_after(&ngram_layer.snapshot(), &ids64[..cut - offset]);
+        let ngram = ngram_layer
+            .forward(&[ids64], &self.device, DType::F32)?
+            .squeeze(0)?
+            .contiguous()?;
+        if let Err(e) = dec.prefill_cut(&ids, offset, &ngram, chunk, cut - offset) {
+            native.active = false;
+            return Err(e);
+        }
+        native.len = offset + ids.len();
+        let logits = dec.logits()?;
+        let vocab = logits.len();
+        native.cut_carried = Some(carried);
+        Ok(Some(Tensor::from_vec(logits, (1, 1, vocab), &self.device)?))
+    }
+
+    /// The prefix snapshot of the cut [`Self::prefill_with_snapshot`]
+    /// kept, taken from the state it kept there and the attention caches'
+    /// first cells, which decode leaves as they were. `None` when no cut
+    /// is kept (another sequence has started since). The kept state goes
+    /// either way.
+    #[cfg(feature = "strata-kernels")]
+    pub fn snapshot_at_cut(&mut self) -> Result<Option<KvCacheSnapshot>> {
+        let Some(mut native) = self.native.take() else {
+            return Ok(None);
+        };
+        let out = match native.cut_carried.take() {
+            Some(carried) if native.decoder.cut_len().is_some() && native.active => {
+                self.native_snapshot(&native, Some(&carried)).map(Some)
+            }
+            _ => Ok(None),
+        };
+        native.decoder.clear_cut();
+        self.native = Some(native);
+        out
+    }
+
     /// A prompt with images on the native prefill (#428), from cell 0:
     /// `None` when the engine is not attached or not taking image prompts
     /// (candle prefills it then). `axes` are every token's (t, h, w) from
@@ -846,11 +955,15 @@ impl Qwen4ExpForCausalLM {
     /// (#433), which the next refill then sizes around it. In host memory
     /// it would cost the prompt a synchronous copy (~0.1 s at 16k tokens).
     #[cfg(feature = "strata-kernels")]
-    fn native_snapshot(&self, native: &NativeDecode) -> Result<KvCacheSnapshot> {
+    fn native_snapshot(
+        &self,
+        native: &NativeDecode,
+        cut: Option<&[Vec<i64>]>,
+    ) -> Result<KvCacheSnapshot> {
         const MORE: u64 = 512 << 20;
         let mut tries = 0;
         loop {
-            match self.export_native(native) {
+            match self.export_native(native, cut) {
                 Err(e) if format!("{e:#}").contains("OUT_OF_MEMORY") && tries < 8 => {
                     tries += 1;
                     if native.decoder.borrow_more(MORE)? == 0 {
@@ -862,22 +975,36 @@ impl Qwen4ExpForCausalLM {
         }
     }
 
+    /// The engine's state as a snapshot: the live one, or with `cut` (the
+    /// n-gram ids carried there) the one [`NativeDecoder::prefill_cut`]
+    /// kept at its cut.
     #[cfg(feature = "strata-kernels")]
-    fn export_native(&self, native: &NativeDecode) -> Result<KvCacheSnapshot> {
+    fn export_native(
+        &self,
+        native: &NativeDecode,
+        cut: Option<&[Vec<i64>]>,
+    ) -> Result<KvCacheSnapshot> {
         use crate::harness::arch::snapshot::LayerKvSnapshot;
         let dec = &native.decoder;
+        let len = match cut {
+            Some(_) => dec.cut_len().context("no state kept at a cut")?,
+            None => native.len,
+        };
         let mut layers = Vec::with_capacity(self.num_layers);
         for i in 0..self.num_layers {
             layers.push(match dec.layer_is_linear(i) {
                 Some(true) => {
-                    let (conv, rec) = dec.export_linear(i, self.dtype)?;
+                    let (conv, rec) = match cut {
+                        Some(_) => dec.export_cut_linear(i, self.dtype)?,
+                        None => dec.export_linear(i, self.dtype)?,
+                    };
                     LayerKvSnapshot::Linear {
                         conv_state: Some(conv),
                         recurrent_state: Some(rec),
                     }
                 }
                 Some(false) => {
-                    let (k, v, keys) = dec.export_full(i, native.len, self.dtype)?;
+                    let (k, v, keys) = dec.export_full(i, len, self.dtype)?;
                     LayerKvSnapshot::FullSparse {
                         kv: Some((k, v)),
                         indexer_keys: Some(keys),
@@ -886,12 +1013,16 @@ impl Qwen4ExpForCausalLM {
                 None => anyhow::bail!("the engine has no layer {i}"),
             });
         }
-        let ple = match &self.ngram {
-            Some(n) => Some(PleSnapshot {
+        let ple = match (&self.ngram, cut) {
+            (Some(_), Some(carried)) => Some(PleSnapshot {
+                conv_state: Some(dec.export_cut_ple(self.dtype)?),
+                carried_ids: carried.to_vec(),
+            }),
+            (Some(n), None) => Some(PleSnapshot {
                 conv_state: Some(dec.export_ple(self.dtype)?),
                 carried_ids: n.snapshot(),
             }),
-            None => None,
+            (None, _) => None,
         };
         Ok(KvCacheSnapshot {
             layers,
@@ -1440,7 +1571,7 @@ impl Qwen4ExpForCausalLM {
                 candle_core::bail!("a sequence with an image has no snapshot");
             }
             return self
-                .native_snapshot(native)
+                .native_snapshot(native, None)
                 .map_err(|e| candle_core::Error::Msg(format!("native snapshot: {e:#}")));
         }
         #[cfg(feature = "strata-kernels")]

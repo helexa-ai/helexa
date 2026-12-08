@@ -327,6 +327,21 @@ pub(crate) fn run(device_index: u32, rx: Receiver<Job>, poisoned: Arc<AtomicBool
                 }
                 let _ = reply.send(result);
             }
+            Job::ForwardLogitsCut {
+                handle,
+                tokens,
+                offset,
+                cut,
+                reply,
+            } => {
+                let result = forward_logits_cut(&mut state, handle, &tokens, offset, cut);
+                trace_device_pool(&state, "forward", tokens.len());
+                let _ = reply.send(result);
+            }
+            Job::SnapshotCut { handle, reply } => {
+                let result = snapshot_cut(&mut state, handle);
+                let _ = reply.send(result);
+            }
             Job::AssembleKvBatch {
                 handle,
                 seqs,
@@ -2149,6 +2164,51 @@ fn forward_logits(
     Ok(values)
 }
 
+/// [`Job::ForwardLogitsCut`]: the prompt in one pass, keeping its cut.
+fn forward_logits_cut(
+    state: &mut DeviceWorkerState,
+    handle: ArchHandle,
+    tokens: &[u32],
+    offset: usize,
+    cut: usize,
+) -> anyhow::Result<Option<Vec<f32>>> {
+    use candle_core::{DType, Tensor};
+    let input = Tensor::new(tokens, &state.device)?.unsqueeze(0)?;
+    let arch = state
+        .models
+        .get_mut(&handle)
+        .ok_or_else(|| anyhow::anyhow!("ForwardLogitsCut: no model for handle {}", handle.0))?;
+    let Some(logits) = arch.prefill_with_snapshot(&input, offset, cut)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        logits
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?,
+    ))
+}
+
+/// [`Job::SnapshotCut`]: the kept cut's snapshot, stored beside those
+/// [`Job::SnapshotKv`] takes.
+fn snapshot_cut(
+    state: &mut DeviceWorkerState,
+    handle: ArchHandle,
+) -> anyhow::Result<Option<(KvSnapshotId, u64)>> {
+    let arch = state
+        .models
+        .get_mut(&handle)
+        .ok_or_else(|| anyhow::anyhow!("SnapshotCut: no model for handle {}", handle.0))?;
+    let Some(snap) = arch.snapshot_at_cut()? else {
+        return Ok(None);
+    };
+    let id = KvSnapshotId(state.next_kv_snapshot_id);
+    state.next_kv_snapshot_id = state.next_kv_snapshot_id.wrapping_add(1);
+    let bytes = snap.size_bytes();
+    state.kv_snapshots.insert((handle, id.0), snap);
+    Ok(Some((id, bytes)))
+}
+
 /// Assemble stored per-sequence snapshots into a batched cache state
 /// and install it as the model's live state (#98). Split-borrows the
 /// snapshot map (immutable) and the model slab (mutable) — disjoint
@@ -2449,6 +2509,12 @@ fn drain_poisoned(job: Job, device_index: u32) {
             let _ = reply.send(Err(err()));
         }
         Job::AssembleKvBatch { reply, .. } => {
+            let _ = reply.send(Err(err()));
+        }
+        Job::ForwardLogitsCut { reply, .. } => {
+            let _ = reply.send(Err(err()));
+        }
+        Job::SnapshotCut { reply, .. } => {
             let _ = reply.send(Err(err()));
         }
         Job::ForwardLogitsMulti { reply, .. } => {

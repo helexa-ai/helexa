@@ -1331,6 +1331,36 @@ impl ModelArch {
         }
     }
 
+    /// A prompt from `offset` prefilled in one pass, keeping what a
+    /// prefix snapshot of its first `cut` cells needs (#433):
+    /// `(1, 1, vocab)` logits, or `None` when the architecture cannot and
+    /// the caller prefills the two parts in turn.
+    pub fn prefill_with_snapshot(
+        &mut self,
+        input: &Tensor,
+        offset: usize,
+        cut: usize,
+    ) -> Result<Option<Tensor>> {
+        match self {
+            #[cfg(feature = "strata-kernels")]
+            ModelArch::Qwen4Exp(m) => m.prefill_with_snapshot(input, offset, cut),
+            _ => {
+                let _ = (input, offset, cut);
+                Ok(None)
+            }
+        }
+    }
+
+    /// The snapshot [`Self::prefill_with_snapshot`] kept the state for,
+    /// if the sequence it was kept in is still the live one.
+    pub fn snapshot_at_cut(&mut self) -> Result<Option<super::arch::snapshot::KvCacheSnapshot>> {
+        match self {
+            #[cfg(feature = "strata-kernels")]
+            ModelArch::Qwen4Exp(m) => m.snapshot_at_cut(),
+            _ => Ok(None),
+        }
+    }
+
     /// Replace the live cache state with a stored snapshot — the
     /// restore-instead-of-clear half of prefix caching.
     pub fn restore_kv_cache(
@@ -7991,15 +8021,81 @@ pub(crate) async fn store_prefix_snapshot_via_worker(
     let Some(cache) = prefix_cache else { return };
     match worker.snapshot_kv(handle).await {
         Ok((id, bytes)) => {
-            let evicted =
-                lock_prefix_cache(cache).insert(prompt_tokens, KvSnapshotRef::Worker(id), bytes);
-            for r in evicted {
-                if let KvSnapshotRef::Worker(evicted_id) = r {
-                    let _ = worker.drop_kv_snapshot(handle, evicted_id).await;
-                }
-            }
+            register_worker_snapshot(worker, handle, cache, prompt_tokens, id, bytes).await
         }
         Err(e) => tracing::debug!(error = %e, "prefix cache: snapshot failed; not cached"),
+    }
+}
+
+/// Files a snapshot the worker stored under the tokens it covers, and
+/// drops the ones that displaces.
+async fn register_worker_snapshot(
+    worker: &super::device_worker::DeviceWorkerHandle,
+    handle: super::device_worker::ArchHandle,
+    cache: &ModelPrefixCache,
+    tokens: Vec<u32>,
+    id: super::device_worker::KvSnapshotId,
+    bytes: u64,
+) {
+    let evicted = lock_prefix_cache(cache).insert(tokens, KvSnapshotRef::Worker(id), bytes);
+    for r in evicted {
+        if let KvSnapshotRef::Worker(evicted_id) = r {
+            let _ = worker.drop_kv_snapshot(handle, evicted_id).await;
+        }
+    }
+}
+
+/// Prefills `prompt_tokens` from `reused` for a prefix snapshot of the
+/// first `cut`. A model that can does it in one pass, keeping the state
+/// at the cut (#433): the snapshot is taken by [`store_cut_snapshot`] once
+/// the reply is out, and `Some(tokens)` says so. Otherwise the prefix is
+/// prefilled, snapshotted and the rest prefilled after it, and the
+/// snapshot is already stored (`None`). Returns the last logits too.
+#[cfg(feature = "cuda")]
+async fn prefill_with_cut_via_worker(
+    worker: &super::device_worker::DeviceWorkerHandle,
+    handle: super::device_worker::ArchHandle,
+    prefix_cache: Option<&ModelPrefixCache>,
+    prompt_tokens: &[u32],
+    reused: usize,
+    cut: usize,
+) -> Result<(Vec<f32>, Option<Vec<u32>>)> {
+    if prefix_cache.is_some() && prompt_tokens.len() - reused <= prefill_chunk_tokens() {
+        let one_pass = worker
+            .forward_logits_cut(handle, prompt_tokens[reused..].to_vec(), reused, cut)
+            .await
+            .map_err(|e| anyhow::anyhow!("prefill with a cut at {cut}: {e:#}"))?;
+        if let Some(logits) = one_pass {
+            return Ok((logits, Some(prompt_tokens[..cut].to_vec())));
+        }
+    }
+    chunked_prefill_via_worker(worker, handle, &prompt_tokens[..cut], reused).await?;
+    store_prefix_snapshot_via_worker(worker, handle, prefix_cache, prompt_tokens[..cut].to_vec())
+        .await;
+    let logits = chunked_prefill_via_worker(worker, handle, prompt_tokens, cut).await?;
+    Ok((logits, None))
+}
+
+/// Stores the snapshot of the cut a one-pass prefill kept, under the
+/// `tokens` it covers, after the reply that prefill served.
+#[cfg(feature = "cuda")]
+async fn store_cut_snapshot(
+    worker: &super::device_worker::DeviceWorkerHandle,
+    handle: super::device_worker::ArchHandle,
+    prefix_cache: Option<&ModelPrefixCache>,
+    tokens: Option<Vec<u32>>,
+) {
+    let (Some(cache), Some(tokens)) = (prefix_cache, tokens) else {
+        return;
+    };
+    match worker.snapshot_cut(handle).await {
+        Ok(Some((id, bytes))) => {
+            register_worker_snapshot(worker, handle, cache, tokens, id, bytes).await
+        }
+        Ok(None) => tracing::debug!("prefix cache: the cut was not kept; not cached"),
+        Err(e) => {
+            tracing::debug!(error = %e, "prefix cache: snapshot at the cut failed; not cached")
+        }
     }
 }
 
@@ -8209,19 +8305,15 @@ async fn run_inference_via_worker(
     } else {
         None
     };
-    let logits_vec = match cut {
+    let (logits_vec, cut_kept) = match cut {
         Some(c) => {
-            chunked_prefill_via_worker(worker, handle, &prompt_tokens[..c], reused).await?;
-            store_prefix_snapshot_via_worker(
-                worker,
-                handle,
-                prefix_cache,
-                prompt_tokens[..c].to_vec(),
-            )
-            .await;
-            chunked_prefill_via_worker(worker, handle, prompt_tokens, c).await?
+            prefill_with_cut_via_worker(worker, handle, prefix_cache, prompt_tokens, reused, c)
+                .await?
         }
-        None => chunked_prefill_via_worker(worker, handle, prompt_tokens, reused).await?,
+        None => (
+            chunked_prefill_via_worker(worker, handle, prompt_tokens, reused).await?,
+            None,
+        ),
     };
     let logits = Tensor::new(logits_vec.as_slice(), &Device::Cpu)?;
     let mut next_token = match sample_with_penalty(
@@ -8279,6 +8371,7 @@ async fn run_inference_via_worker(
         }
     }
 
+    store_cut_snapshot(worker, handle, prefix_cache, cut_kept).await;
     Ok((generated, finish_reason.into()))
 }
 
@@ -8373,6 +8466,9 @@ async fn stream_inference_via_worker(
     // Hoisted out of the match so the Finish event below can report it
     // (#269). Vision requests clear the cache outright, so they keep 0.
     let mut cached_tokens: u32 = 0;
+    // The tokens of a cut a one-pass prefill kept, snapshotted after the
+    // reply is out.
+    let mut cut_kept = None;
     let logits_vec = match images {
         Some((imgs, image_token_id)) => {
             worker
@@ -8398,16 +8494,17 @@ async fn stream_inference_via_worker(
             };
             match cut {
                 Some(c) => {
-                    chunked_prefill_via_worker(&*worker, handle, &prompt_tokens[..c], reused)
-                        .await?;
-                    store_prefix_snapshot_via_worker(
+                    let (logits, kept) = prefill_with_cut_via_worker(
                         &worker,
                         handle,
                         prefix_cache,
-                        prompt_tokens[..c].to_vec(),
+                        &prompt_tokens,
+                        reused,
+                        c,
                     )
-                    .await;
-                    chunked_prefill_via_worker(&*worker, handle, &prompt_tokens, c).await?
+                    .await?;
+                    cut_kept = kept;
+                    logits
                 }
                 None => {
                     chunked_prefill_via_worker(&*worker, handle, &prompt_tokens, reused).await?
@@ -8642,6 +8739,7 @@ async fn stream_inference_via_worker(
             }),
         })
         .await;
+    store_cut_snapshot(&worker, handle, prefix_cache, cut_kept).await;
 
     Ok(finish_reason.as_openai_str().to_string())
 }
