@@ -285,6 +285,7 @@ fn run_gdn_prefill(
             r.device_ptr(r.stream()).0,
             tokens,
             None,
+            None,
         )?;
         cuda.cuda_stream().synchronize()?;
         elapsed = started.elapsed().as_micros();
@@ -299,6 +300,7 @@ fn run_gdn_prefill(
         &shapes,
         r.device_ptr(r.stream()).0,
         tokens,
+        None,
         None,
     )?;
     let got = cuda.clone_dtoh(&r)?;
@@ -835,6 +837,7 @@ fn run_qsa_prefill(
             r.device_ptr(r.stream()).0,
             p0,
             t,
+            None,
         )?;
         cuda.cuda_stream().synchronize()?;
         let native_us = started.elapsed().as_micros();
