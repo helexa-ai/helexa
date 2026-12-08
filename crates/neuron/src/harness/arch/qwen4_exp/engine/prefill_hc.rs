@@ -5,6 +5,14 @@
 //! the half's mixed input, in f32, BF16 and FP16 (each projection reads
 //! the image its kernel wants), and the inject logits the write scales by.
 //! The write adds the half's output `bo` back into the residual, in place.
+//!
+//! As in Strata's prompt path, a write that knows the next half's norm
+//! normalizes the rows it has just written (`gr_write_norm_rs`), so that
+//! half's read does not read the residual back for it, and the read's up
+//! projection carries the mix as its epilogue (`gr_upmix`), so the
+//! `T x hc x n_embd` gated product is never written. Both are the same
+//! sums as the kernels they replace; `NEURON_HC_FUSED=0` keeps those for
+//! an A/B.
 
 use std::ffi::c_void;
 
@@ -20,6 +28,10 @@ use crate::cuda::strata as ffi;
 fn address<T>(slice: &CudaSlice<T>) -> u64 {
     slice.device_ptr(slice.stream()).0
 }
+
+/// Below this many tokens the read keeps the up GEMM and the separate
+/// mix: Strata's threshold, where cuBLAS changes kernels.
+const UPMIX_MIN_T: usize = 33;
 
 /// The widths Strata's prompt kernels are built for.
 const N_EMBD: usize = 2560;
@@ -48,6 +60,11 @@ pub struct ChunkHc {
     mixed16: CudaSlice<u16>,
     mixed_h: CudaSlice<u16>,
     bo: CudaSlice<f32>,
+    /// The norm weights the last write normalized its rows with, when it
+    /// did: `rs` and `xn16` then hold the next read's normalization.
+    normed: Option<u64>,
+    /// The fused write and read (`NEURON_HC_FUSED=0` turns them off).
+    fused: bool,
 }
 
 impl ChunkHc {
@@ -71,6 +88,8 @@ impl ChunkHc {
             mixed16: device.alloc_zeros(cap * n)?,
             mixed_h: device.alloc_zeros(cap * n)?,
             bo: device.alloc_zeros(cap * n)?,
+            normed: None,
+            fused: std::env::var("NEURON_HC_FUSED").as_deref() != Ok("0"),
         })
     }
 
@@ -117,18 +136,22 @@ impl ChunkHc {
         // rows (allocated for `cap >= t` in `new`, or a decode-engine
         // weight of the checked shape), on `stream`.
         unsafe {
-            check(
-                ffi::neuron_prefill_gr_norm_rs(
-                    r as *const f32,
-                    w.norm.address() as *const f32,
-                    s.eps,
-                    address(&self.rs) as *mut f32,
-                    address(&self.xn16) as *mut u16,
-                    ti,
-                    stream,
-                ),
-                "hc norm",
-            )?;
+            // The rows were normalized by the write before, with this
+            // half's weights, unless something wrote them since.
+            if self.normed.take() != Some(w.norm.address()) {
+                check(
+                    ffi::neuron_prefill_gr_norm_rs(
+                        r as *const f32,
+                        w.norm.address() as *const f32,
+                        s.eps,
+                        address(&self.rs) as *mut f32,
+                        address(&self.xn16) as *mut u16,
+                        ti,
+                        stream,
+                    ),
+                    "hc norm",
+                )?;
+            }
             gemm(
                 device,
                 Elem::Bf16,
@@ -151,22 +174,44 @@ impl ChunkHc {
             gemm(
                 device,
                 Elem::Bf16,
-                address(&self.lo16),
-                w.up.address(),
-                address(&self.gated),
-                t,
-                wide,
-                s.hc_lr,
-            )?;
-            gemm(
-                device,
-                Elem::Bf16,
                 address(&self.xn16),
                 w.inject.address(),
                 address(&self.inj),
                 t,
                 s.hc,
                 wide,
+            )?;
+            if self.fused && t >= UPMIX_MIN_T {
+                let mut launched = 0i32;
+                check(
+                    ffi::neuron_prefill_gr_upmix(
+                        address(&self.lo16) as *const u16,
+                        w.up.address() as *const u16,
+                        r as *const f32,
+                        address(&self.rs) as *const f32,
+                        w.norm.address() as *const f32,
+                        address(&self.mixed) as *mut f32,
+                        address(&self.mixed16) as *mut u16,
+                        address(&self.mixed_h) as *mut u16,
+                        ti,
+                        stream,
+                        &mut launched,
+                    ),
+                    "hc up + mix",
+                )?;
+                if launched == 1 {
+                    return Ok(());
+                }
+            }
+            gemm(
+                device,
+                Elem::Bf16,
+                address(&self.lo16),
+                w.up.address(),
+                address(&self.gated),
+                t,
+                wide,
+                s.hc_lr,
             )?;
             check(
                 ffi::neuron_prefill_gr_mix_r(
@@ -185,28 +230,71 @@ impl ChunkHc {
         }
     }
 
-    /// `r += bo * 2 sigmoid(inj / hc)` per stream, over `t` rows.
-    pub fn write(&self, device: &CudaDevice, s: &GdnShapes, r: u64, t: usize) -> Result<()> {
+    /// `r += bo * 2 sigmoid(inj / hc)` per stream, over `t` rows. With
+    /// `next_norm`, the norm weights of the half that reads the rows next
+    /// with nothing writing them between, the rows are normalized for
+    /// that read on the way.
+    pub fn write(
+        &mut self,
+        device: &CudaDevice,
+        s: &GdnShapes,
+        r: u64,
+        t: usize,
+        next_norm: Option<u64>,
+    ) -> Result<()> {
         ensure!(
             t > 0 && t <= self.cap,
             "a chunk of {t} tokens (capacity {})",
             self.cap
         );
+        let stream = device.cuda_stream().cu_stream() as *mut c_void;
+        self.normed = None;
         // SAFETY: `r` holds `t` residual rows, `bo` and `inj` `t` rows
-        // written by this chunk's read and mixer.
-        check(
-            unsafe {
-                ffi::neuron_prefill_gr_write(
-                    r as *mut f32,
-                    address(&self.bo) as *const f32,
-                    address(&self.inj) as *const f32,
-                    s.hc as i64,
-                    t as i64,
-                    device.cuda_stream().cu_stream() as *mut c_void,
-                )
-            },
-            "hc write",
-        )
+        // written by this chunk's read and mixer; `rs` and `xn16` room
+        // for `t` rows, and `next_norm` the `hc * n_embd` f32 weights of
+        // a half of this model.
+        match next_norm.filter(|_| self.fused) {
+            Some(norm) => {
+                check(
+                    unsafe {
+                        ffi::neuron_prefill_gr_write_norm_rs(
+                            r as *mut f32,
+                            address(&self.bo) as *const f32,
+                            address(&self.inj) as *const f32,
+                            s.hc as i64,
+                            norm as *const f32,
+                            s.eps,
+                            address(&self.rs) as *mut f32,
+                            address(&self.xn16) as *mut u16,
+                            t as i64,
+                            stream,
+                        )
+                    },
+                    "hc write + norm",
+                )?;
+                self.normed = Some(norm);
+                Ok(())
+            }
+            None => check(
+                unsafe {
+                    ffi::neuron_prefill_gr_write(
+                        r as *mut f32,
+                        address(&self.bo) as *const f32,
+                        address(&self.inj) as *const f32,
+                        s.hc as i64,
+                        t as i64,
+                        stream,
+                    )
+                },
+                "hc write",
+            ),
+        }
+    }
+
+    /// Forgets a normalization a write left, for a caller that writes the
+    /// residual between halves.
+    pub fn invalidate(&mut self) {
+        self.normed = None;
     }
 }
 

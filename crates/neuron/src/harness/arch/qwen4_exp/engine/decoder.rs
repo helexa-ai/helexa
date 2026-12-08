@@ -53,6 +53,16 @@ struct Layer {
     moe: MoeWeights,
 }
 
+impl Layer {
+    /// The address of the mixer half's hyper-connection norm weights.
+    fn mixer_norm(&self) -> u64 {
+        match &self.mixer {
+            Mixer::Linear(w, _) => w.hc().norm.address(),
+            Mixer::Full(w, _) => w.hc().norm.address(),
+        }
+    }
+}
+
 /// Weights the engine reads from candle's model instead of loading its
 /// own: the embedding and the LM head, both `(vocab, hidden)` BF16.
 pub struct SharedWeights {
@@ -986,7 +996,13 @@ impl NativeDecoder {
             }
             let n_layers = self.layers.len();
             for i in 0..n_layers {
+                // The norm of the half after this layer's MoE, for its
+                // write to normalize with: none before PLE writes the
+                // residual, or after the last layer.
+                let after = (i + 1 < n_layers && i + 1 != self.ple_layer)
+                    .then(|| self.layers[i + 1].mixer_norm());
                 if i == self.ple_layer {
+                    p.hc.invalidate();
                     let region = p.moe.idle_region();
                     let at = cut.as_mut().map(|(k, st)| (*k, &mut st.ple));
                     self.ple
@@ -994,18 +1010,27 @@ impl NativeDecoder {
                         .with_context(|| format!("PLE (layer {i})"))?;
                 }
                 let layer = &mut self.layers[i];
+                let moe_norm = Some(layer.moe.hc().norm.address());
                 match &mut layer.mixer {
                     Mixer::Linear(w, state) => {
                         let at = cut
                             .as_mut()
                             .and_then(|(k, st)| Some((*k, st.linear[i].as_mut()?)));
                         p.gdn
-                            .forward(&self.device, &mut p.hc, w, state, &s, r, t, at)
+                            .forward(&self.device, &mut p.hc, w, state, &s, r, t, at, moe_norm)
                     }
-                    Mixer::Full(w, cache) => {
-                        p.qsa
-                            .forward(&self.device, &mut p.hc, w, cache, &s, &a, r, pos0, t)
-                    }
+                    Mixer::Full(w, cache) => p.qsa.forward(
+                        &self.device,
+                        &mut p.hc,
+                        w,
+                        cache,
+                        &s,
+                        &a,
+                        r,
+                        pos0,
+                        t,
+                        moe_norm,
+                    ),
                 }
                 .with_context(|| format!("layer {i} mixer"))?;
                 p.hc.read(&self.device, layer.moe.hc(), &s, r, t)?;
@@ -1028,7 +1053,7 @@ impl NativeDecoder {
                         p.hc.bo(),
                     )
                     .with_context(|| format!("layer {i} MoE"))?;
-                p.hc.write(&self.device, &s, r, t)?;
+                p.hc.write(&self.device, &s, r, t, after)?;
             }
             let last = r + ((t - 1) * s.hc * s.n_embd * 4) as u64;
             self.head(last)
