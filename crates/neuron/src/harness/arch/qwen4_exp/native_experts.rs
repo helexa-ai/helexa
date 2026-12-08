@@ -419,6 +419,10 @@ struct DeviceRouting {
     workspace: Mutex<Workspace>,
     /// The largest blob of any layer, which sizes the decode arena.
     max_blob_bytes: usize,
+    /// The most rows a routed launch may carry, which sizes that arena:
+    /// candle's decode windows, until the engine is the only path and
+    /// decodes one row (#433).
+    max_rows: std::sync::atomic::AtomicUsize,
 }
 
 /// Routing counts for [`super::tier_policy`], and the steps since load.
@@ -1270,7 +1274,25 @@ impl GgufExpertSource {
             experts,
             workspace: Mutex::new(Workspace::default()),
             max_blob_bytes: self.layers.iter().map(|l| l.blob_bytes).max().unwrap_or(0),
+            max_rows: std::sync::atomic::AtomicUsize::new(TIER_ADMIT_MAX_ROWS),
         })
+    }
+
+    /// Bounds routed launches to `rows` rows, sizing their buffers to
+    /// match (#433): at 16 rows the decode arena holds 160 experts, half
+    /// a gigabyte a single-row decode never touches. Before the first
+    /// launch, since a captured step holds the buffers' addresses.
+    pub fn limit_routed_rows(&self, rows: usize) -> candle_core::Result<()> {
+        let Some(routing) = &self.routing else {
+            return Ok(());
+        };
+        let rows = rows.clamp(1, TIER_ADMIT_MAX_ROWS);
+        routing
+            .max_rows
+            .store(rows, std::sync::atomic::Ordering::Relaxed);
+        // Whatever a launch sized already goes; the next sizes it again.
+        *routing.workspace.lock().map_err(candle_err)? = Workspace::default();
+        Ok(())
     }
 
     /// Fills a peer tier on `device` with the hottest experts the primary
@@ -1281,7 +1303,7 @@ impl GgufExpertSource {
         let started = std::time::Instant::now();
         let layers = self.layers.len();
         let experts = routing.experts;
-        let max_entries = TIER_ADMIT_MAX_ROWS * PEER_MAX_K;
+        let max_entries = routing.max_rows.load(std::sync::atomic::Ordering::Relaxed) * PEER_MAX_K;
         let gu: Vec<i32> = self.layers.iter().map(|l| l.gu_type).collect();
         let dn: Vec<i32> = self.layers.iter().map(|l| l.d_type).collect();
         let blob: Vec<u64> = self.layers.iter().map(|l| l.blob_bytes as u64).collect();
@@ -1676,10 +1698,9 @@ impl GgufExpertSource {
             .routing
             .as_ref()
             .ok_or_else(|| candle_err("device routing is not enabled"))?;
-        if rows > TIER_ADMIT_MAX_ROWS {
-            candle_core::bail!(
-                "device routing takes at most {TIER_ADMIT_MAX_ROWS} rows, got {rows}"
-            );
+        let max_rows = routing.max_rows.load(std::sync::atomic::Ordering::Relaxed);
+        if rows > max_rows {
+            candle_core::bail!("device routing takes at most {max_rows} rows, got {rows}");
         }
         let layer = &self.layers[layer_index];
         let hidden = self.n_embd;
@@ -1691,7 +1712,7 @@ impl GgufExpertSource {
         let cap_groups = entries.min(experts);
         // Sized for the largest batch this path takes, once, so nothing
         // here is reallocated under a captured step.
-        let max_entries = TIER_ADMIT_MAX_ROWS * k;
+        let max_entries = max_rows * k;
         let max_groups = max_entries.min(experts);
         ensure_capacity(&self.device, &mut ws.grp_ptr, max_groups)?;
         ensure_capacity(&self.device, &mut ws.grp_start, max_groups + 1)?;
@@ -1711,7 +1732,7 @@ impl GgufExpertSource {
         ensure_capacity(
             &self.device,
             &mut ws.q8,
-            TIER_ADMIT_MAX_ROWS * (hidden / Q8_1_BLOCK_VALUES) * Q8_1_BLOCK_BYTES,
+            max_rows * (hidden / Q8_1_BLOCK_VALUES) * Q8_1_BLOCK_BYTES,
         )?;
         // SAFETY: a pure function of its integer arguments.
         let scratch_bytes = unsafe {
@@ -1727,7 +1748,7 @@ impl GgufExpertSource {
         let q8 = device_address(ws.q8.as_ref().expect("allocated"));
         let (skip, owner) = match self.peer.get() {
             Some(peer) => {
-                if entries > TIER_ADMIT_MAX_ROWS * PEER_MAX_K {
+                if entries > max_rows * PEER_MAX_K {
                     candle_core::bail!(
                         "the peer tier takes at most {PEER_MAX_K} experts per token"
                     );

@@ -178,6 +178,23 @@ mod kernels {
         pub fn shared(&self, name: &str) -> Option<Arc<CudaSlice<u8>>> {
             self.uploaded.lock().ok()?.get(name).cloned()
         }
+
+        /// Lets go of the uploads held for sharing, once whatever shares
+        /// them holds its own reference: those nobody took are freed with
+        /// the layers that read them, rather than outliving them (#433).
+        pub fn forget_uploads(&self) {
+            if let Ok(mut uploaded) = self.uploaded.lock() {
+                uploaded.clear();
+            }
+        }
+
+        /// Every upload held for sharing, with its size.
+        pub fn held(&self) -> Vec<(String, usize)> {
+            self.uploaded
+                .lock()
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.len())).collect())
+                .unwrap_or_default()
+        }
     }
 
     impl GgufDenseSource {

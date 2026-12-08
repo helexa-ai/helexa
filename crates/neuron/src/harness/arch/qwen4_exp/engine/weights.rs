@@ -334,9 +334,74 @@ mod device {
         /// Candle's dense source, whose uploads in the GGUF's own layout
         /// the engine shares instead of uploading again.
         shared: Option<Arc<GgufDenseSource>>,
+        /// Bytes uploaded and shared, by tensor name without its layer
+        /// (#433): what the engine adds to the card, for the load log.
+        ledger: std::cell::RefCell<std::collections::BTreeMap<String, (u64, u64)>>,
     }
 
     impl Gguf {
+        /// `blk.N.attn_qkv.weight` without its layer: `attn_qkv.weight`.
+        fn layerless(name: &str) -> &str {
+            match name.strip_prefix("blk.") {
+                Some(rest) => rest.split_once('.').map_or(rest, |(_, t)| t),
+                None => name,
+            }
+        }
+
+        fn note(&self, name: &str, bytes: usize, shared: bool) {
+            let mut ledger = self.ledger.borrow_mut();
+            let e = ledger.entry(Self::layerless(name).to_string()).or_default();
+            if shared {
+                e.1 += bytes as u64;
+            } else {
+                e.0 += bytes as u64;
+            }
+        }
+
+        /// Logs what the uploads so far took, the largest first.
+        pub fn log_uploads(&self) {
+            let ledger = self.ledger.borrow();
+            let mut rows: Vec<_> = ledger.iter().collect();
+            rows.sort_by_key(|(_, (fresh, _))| std::cmp::Reverse(*fresh));
+            let total: u64 = rows.iter().map(|(_, (f, _))| f).sum();
+            let shared: u64 = rows.iter().map(|(_, (_, s))| s).sum();
+            tracing::info!(
+                uploaded_mb = total >> 20,
+                shared_mb = shared >> 20,
+                "native engine weights"
+            );
+            if let Some(source) = &self.shared {
+                let mut unasked: std::collections::BTreeMap<String, u64> = Default::default();
+                let held = source.held();
+                tracing::debug!(
+                    entries = held.len(),
+                    held_mb = held.iter().map(|(_, b)| *b as u64).sum::<u64>() >> 20,
+                    "dense source holds for sharing"
+                );
+                for (name, bytes) in held {
+                    let key = Self::layerless(&name);
+                    if ledger.get(key).is_none_or(|(_, sh)| *sh == 0) {
+                        *unasked.entry(key.to_string()).or_default() += bytes as u64;
+                    }
+                }
+                for (name, bytes) in unasked {
+                    tracing::debug!(
+                        tensor = name.as_str(),
+                        held_mb = bytes >> 20,
+                        "dense source holds what the engine did not share"
+                    );
+                }
+            }
+            for (name, (fresh, sh)) in rows.iter().take(16) {
+                tracing::debug!(
+                    tensor = name.as_str(),
+                    uploaded_mb = fresh >> 20,
+                    shared_mb = sh >> 20,
+                    "native engine weights"
+                );
+            }
+        }
+
         pub fn open(first: &Path, device: &CudaDevice) -> Result<Self> {
             let index = GgufIndex::open(first)?;
             let mut maps = Vec::with_capacity(index.shards.len());
@@ -353,6 +418,7 @@ mod device {
                 maps,
                 device: device.clone(),
                 shared: None,
+                ledger: Default::default(),
             })
         }
 
@@ -409,12 +475,14 @@ mod device {
                     "{name}: the shared copy is {} bytes, not {size}",
                     buf.len()
                 );
+                self.note(name, size, true);
                 return Ok(DeviceTensor {
                     buf: Backing::Shared(buf),
                     ggml_type: t.ggml_type,
                     dims: t.dims.clone(),
                 });
             }
+            self.note(name, size, false);
             self.upload(host, t.ggml_type, t.dims.clone())
         }
 
@@ -433,6 +501,7 @@ mod device {
         pub fn upload_f32(&self, name: &str) -> Result<DeviceTensor> {
             let (values, dims) = self.values_f32(name)?;
             let host: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            self.note(name, host.len(), false);
             self.upload(&host, GGML_F32, dims)
         }
 
@@ -443,6 +512,7 @@ mod device {
                 .iter()
                 .flat_map(|&v| f32_to_f16(v).to_le_bytes())
                 .collect();
+            self.note(name, host.len(), false);
             self.upload(&host, GGML_F16, dims)
         }
 
@@ -453,6 +523,7 @@ mod device {
                 .iter()
                 .flat_map(|&v| f32_to_bf16(v).to_le_bytes())
                 .collect();
+            self.note(name, host.len(), false);
             self.upload(&host, GGML_BF16, dims)
         }
 

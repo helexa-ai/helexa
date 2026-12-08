@@ -559,6 +559,8 @@ impl Qwen4ExpForCausalLM {
         self.layers = Vec::new();
         // Nothing but the engine reads the embedding now, and it reads
         // it from host memory: candle's copy on the card goes (#433).
+        // A single-row decode is all that routes experts now.
+        native.decoder.limit_routed_rows()?;
         let moved = native.decoder.embedding_to_host()?;
         self.embed_tokens = None;
         tracing::info!(
