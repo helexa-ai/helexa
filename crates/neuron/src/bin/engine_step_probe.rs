@@ -591,8 +591,8 @@ fn image_parity(
     tokens: &[u32],
 ) -> Result<()> {
     use base64::Engine;
-    use neuron::harness::arch::qwen3_5::vision::{VisionConfig, VisionTower};
-    use neuron::harness::arch::qwen4_exp::model::Vision;
+    use neuron::harness::arch::qwen3_5::vision::VisionConfig;
+    use neuron::harness::arch::qwen4_exp::model::{Vision, VisionSource};
     use neuron::harness::preprocess::{PreprocessProfile, preprocess_data_uri};
 
     let chunk: usize = std::env::var("PROBE_NATIVE_PREFILL")
@@ -613,10 +613,12 @@ fn image_parity(
         id("vision_end_token_id")?,
     );
     let vcfg: VisionConfig = serde_json::from_value(raw["vision_config"].clone())?;
-    // SAFETY: the checkpoint is not modified while mapped.
-    let vb = unsafe { ShardedSafeTensors::var_builder(paths, DType::BF16, device)? };
-    let tower = VisionTower::load(vcfg, vb.pp("model.visual"))?;
-    model.attach_vision(Vision::new(tower, device.clone()));
+    let source = VisionSource {
+        config: vcfg,
+        paths: paths.to_vec(),
+        dtype: DType::BF16,
+    };
+    model.attach_vision(Vision::new(source, device.clone())?);
     let factor = model.vision_grid_factor().context("no vision tower")?;
 
     for image in images {
