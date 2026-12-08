@@ -151,7 +151,8 @@ pub struct Qwen4ExpForCausalLM {
     /// `hyper_connection_mixer` — `use_combine = false`, so it collapses
     /// rather than scatters, and there is no final norm beside it.
     mixer: HyperConnection,
-    lm_head: Proj,
+    /// `None` once the native engine, holding its own, is the only path.
+    lm_head: Option<Proj>,
     ngram: Option<NGramEmbedding>,
     rotary: Arc<RotaryEmbedding>,
     hc_count: usize,
@@ -396,7 +397,7 @@ impl Qwen4ExpForCausalLM {
             embed_tokens: Some(embed_tokens),
             layers,
             mixer,
-            lm_head,
+            lm_head: Some(lm_head),
             ngram,
             rotary,
             hc_count: text.hc_count,
@@ -428,7 +429,7 @@ impl Qwen4ExpForCausalLM {
     pub fn logits_all_positions(&mut self, input_ids: &Tensor, offset: usize) -> Result<Tensor> {
         let (_, h) = self.forward_inner(input_ids, offset)?;
         let x = self.mixer.collapse(&h)?;
-        Ok(self.lm_head.forward(&x)?)
+        Ok(self.lm_head()?.forward(&x)?)
     }
 
     /// The PLE contribution for one decode token, from the native
@@ -490,7 +491,7 @@ impl Qwen4ExpForCausalLM {
     #[cfg(feature = "strata-kernels")]
     pub fn engine_shared_weights(&self) -> Option<super::engine::decoder::SharedWeights> {
         use crate::harness::arch::qwen3_5::proj::Proj;
-        let Proj::Dense(head) = &self.lm_head else {
+        let Some(Proj::Dense(head)) = &self.lm_head else {
             return None;
         };
         Some(super::engine::decoder::SharedWeights {
@@ -567,6 +568,10 @@ impl Qwen4ExpForCausalLM {
             mb = moved >> 20,
             "embedding moved to mapped host memory for the native engine"
         );
+        // Likewise the LM head, when the engine holds its own.
+        if native.decoder.owns_head() {
+            self.lm_head = None;
+        }
         // The tower serves only image prompts: on the model's card it is
         // loaded for each one, and the cache holds its memory meanwhile.
         if let Some(vision) = self
@@ -583,6 +588,12 @@ impl Qwen4ExpForCausalLM {
             );
         }
         Ok(())
+    }
+
+    fn lm_head(&self) -> Result<&Proj> {
+        self.lm_head
+            .as_ref()
+            .context("the LM head went with candle's layers")
     }
 
     /// The longest sequence this model can carry, prompt and reply
@@ -1549,7 +1560,7 @@ impl Qwen4ExpForCausalLM {
         // them all and [`Self::logits_all_positions`] exists to be
         // compared against it.
         let l = x.dim(1)?;
-        let logits = self.lm_head.forward(&x.i((.., l - 1.., ..))?)?;
+        let logits = self.lm_head()?.forward(&x.i((.., l - 1.., ..))?)?;
         probe.mark("head");
         probe.emit(seq_len);
         Ok((logits, h))

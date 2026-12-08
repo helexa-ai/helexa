@@ -291,6 +291,17 @@ unsafe extern "C" {
         h_v: i32,
         stream: *mut c_void,
     ) -> i32;
+    /// `y = W x` for a Q6_K `w` (`n_out` rows of `n_in`): `x` is
+    /// quantized to q8_1 into `xq` (`n_in / 32` blocks of 36 bytes) first.
+    pub fn neuron_head_q6k(
+        x: *const f32,
+        w: *const c_void,
+        xq: *mut c_void,
+        y: *mut f32,
+        n_in: i64,
+        n_out: i64,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn neuron_bf16_gemv(
         x: *const f32,
         w: *const u16,

@@ -24,7 +24,7 @@ use super::prefill_hc::ChunkHc;
 use super::prefill_moe::PrefillMoe;
 use super::prefill_qsa::PrefillQsa;
 use super::scratch::Carve;
-use super::weights::{DeviceTensor, Gguf};
+use super::weights::{DeviceTensor, GGML_Q6_K, Gguf};
 use crate::cuda::strata as ffi;
 use crate::harness::arch::qwen4_exp::config::TextConfig;
 use crate::harness::arch::qwen4_exp::native_experts::{GgufExpertSource, trim_default_pool};
@@ -68,6 +68,15 @@ impl Layer {
 pub struct SharedWeights {
     pub embed: Tensor,
     pub head: Tensor,
+}
+
+/// The LM head, in the form the engine runs it.
+enum Head {
+    /// Read with the BF16 GEMV: candle's own tensor, or an upload.
+    Bf16(DeviceTensor),
+    /// The GGUF's Q6_K, against the mixer output quantized to q8_1 in
+    /// `xq`.
+    Q6K { w: DeviceTensor, xq: CudaSlice<u8> },
 }
 
 /// The prompt path's chunk buffers (#428), allocated on the first prefill.
@@ -129,7 +138,7 @@ pub struct NativeDecoder {
     mixer_ws: CudaSlice<u8>,
     mixed: CudaSlice<f32>,
     unused_inject: CudaSlice<f32>,
-    head: DeviceTensor,
+    head: Head,
     logits: CudaSlice<f32>,
     /// The residual and its other half: every half-layer reads one and
     /// writes the other, so each layer starts and ends in `residual[0]`.
@@ -246,22 +255,33 @@ impl NativeDecoder {
                 moe: MoeWeights::load(gguf, i, &s, &m)?,
             });
         }
-        gguf.log_uploads();
+        // The head in the GGUF's own Q6_K where it has it (Strata's form,
+        // under half the bytes of a BF16 copy); BF16 otherwise, or with
+        // NEURON_HEAD_Q6K=0 for an A/B.
+        let q6k_head = gguf.ggml_type("output.weight")? == GGML_Q6_K
+            && std::env::var("NEURON_HEAD_Q6K").as_deref() != Ok("0");
         let (embed, head) = match shared {
             // Candle's own BF16 embedding and LM head, read in place: the
             // checkpoint's values, and no second copy on the card.
             Some(w) => {
                 let dims = vec![s.n_embd as u64, cfg.vocab_size as u64];
-                (
-                    DeviceTensor::from_tensor(w.embed, dims.clone())?,
-                    DeviceTensor::from_tensor(w.head, dims)?,
-                )
+                let head = if q6k_head {
+                    gguf.upload_raw("output.weight", row_bytes)?
+                } else {
+                    DeviceTensor::from_tensor(w.head, dims.clone())?
+                };
+                (DeviceTensor::from_tensor(w.embed, dims)?, head)
             }
             None => (
                 gguf.upload_raw("token_embd.weight", row_bytes)?,
-                gguf.upload_bf16("output.weight")?,
+                if q6k_head {
+                    gguf.upload_raw("output.weight", row_bytes)?
+                } else {
+                    gguf.upload_bf16("output.weight")?
+                },
             ),
         };
+        gguf.log_uploads();
         ensure!(
             embed.dims == [s.n_embd as u64, cfg.vocab_size as u64],
             "token_embd is {:?}",
@@ -272,6 +292,18 @@ impl NativeDecoder {
             "output is {:?}",
             head.dims
         );
+        let head = if q6k_head {
+            ensure!(
+                s.n_embd.is_multiple_of(256),
+                "a Q6_K head needs a multiple of 256 inputs"
+            );
+            Head::Q6K {
+                w: head,
+                xq: device.alloc_zeros::<u8>(s.n_embd / 32 * 36)?,
+            }
+        } else {
+            Head::Bf16(head)
+        };
         // SAFETY: a pure function of its arguments.
         let gr_bytes =
             unsafe { ffi::neuron_gr_workspace_bytes(s.n_embd as i64, s.hc as i64, s.hc_lr as i64) };
@@ -315,6 +347,12 @@ impl NativeDecoder {
             layers,
             experts,
         })
+    }
+
+    /// Whether the engine holds its own LM head rather than reading
+    /// candle's: then candle's goes when its layers do.
+    pub fn owns_head(&self) -> bool {
+        matches!(self.head, Head::Q6K { .. })
     }
 
     pub fn stream(&self) -> *mut c_void {
@@ -537,17 +575,26 @@ impl NativeDecoder {
                 ),
                 "final mixer",
             )?;
-            check(
-                ffi::neuron_bf16_gemv(
+            let status = match &self.head {
+                Head::Bf16(w) => ffi::neuron_bf16_gemv(
                     address(&self.mixed) as *const f32,
-                    self.head.address() as *const u16,
+                    w.address() as *const u16,
                     address(&self.logits) as *mut f32,
                     s.n_embd as i64,
                     self.vocab as i64,
                     stream,
                 ),
-                "lm head",
-            )?;
+                Head::Q6K { w, xq } => ffi::neuron_head_q6k(
+                    address(&self.mixed) as *const f32,
+                    w.address() as *const c_void,
+                    address(xq) as *mut c_void,
+                    address(&self.logits) as *mut f32,
+                    s.n_embd as i64,
+                    self.vocab as i64,
+                    stream,
+                ),
+            };
+            check(status, "lm head")?;
         }
         Ok(())
     }
