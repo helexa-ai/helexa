@@ -40,3 +40,10 @@ Added from the same Strata revision, unmodified: `kv_q8`
 (`engine/src/kernels/cuda/`), the decode step's int8 K/V append. The
 prompt append and both attention kernels already read and write the int8
 form.
+
+## Hyper-connection read with Q8_0 weights (#433)
+
+Added from the same Strata revision, unmodified: `fused_gr` (its
+`fused_gr_read_multi` reads the GGUF's Q8_0 hyper-connection projections,
+Strata's `STRATA_HC_Q8`). The AMD read and the profiling stamps it
+references are stubbed in `engine_shim.cu`.

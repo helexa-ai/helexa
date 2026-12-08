@@ -19,7 +19,7 @@ use anyhow::{Result, ensure};
 use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr};
 use candle_core::{CudaDevice, DType, Tensor};
 
-use super::gdn::{GdnShapes, check};
+use super::gdn::{self, GdnShapes, check};
 use super::weights::{DeviceTensor, Gguf};
 use crate::cuda::strata as ffi;
 
@@ -116,8 +116,8 @@ impl AttnWeights {
         let wide = s.hc * s.n_embd;
         let w = Self {
             hc_norm: gguf.upload_f32(&name("hc_attn_norm.weight"))?,
-            hc_down: gguf.upload_bf16(&name("hc_attn_down.weight"))?,
-            hc_up: gguf.upload_bf16(&name("hc_attn_up.weight"))?,
+            hc_down: gdn::hc_projection(gguf, &name("hc_attn_down.weight"))?,
+            hc_up: gdn::hc_projection(gguf, &name("hc_attn_up.weight"))?,
             hc_inject: gguf.upload_bf16(&name("hc_attn_inject.weight"))?,
             q: projection("attn_q.weight", s.n_embd, 2 * a.q_width())?,
             k: projection("attn_k.weight", s.n_embd, a.kv_width())?,
@@ -553,19 +553,16 @@ pub fn forward(
     // entries; every launch is on `stream`.
     unsafe {
         check(
-            ffi::neuron_gr_read(
-                residual as *const f32,
-                w.hc_norm.address() as *const f32,
-                w.hc_down.address() as *const u16,
-                w.hc_up.address() as *const u16,
-                w.hc_inject.address() as *const u16,
-                s.eps,
-                n_embd,
-                hc,
-                hc_lr,
-                address(&sc.gr) as *mut c_void,
-                address(&sc.mixed) as *mut f32,
-                address(&sc.inject) as *mut f32,
+            gdn::hc_read(
+                residual,
+                &w.hc_norm,
+                &w.hc_down,
+                &w.hc_up,
+                &w.hc_inject,
+                s,
+                address(&sc.gr),
+                address(&sc.mixed),
+                address(&sc.inject),
                 stream,
             ),
             "attn gr_read",

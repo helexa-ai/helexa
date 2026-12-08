@@ -14,10 +14,13 @@
 #include <stdexcept>
 #include <string>
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/fused_gdn.hpp"
+#include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -45,6 +48,12 @@ bool& pdl_scope() {
 }
 bool pdl_supported() { return false; }
 bool pdl_launch_ok(const void*, cudaStream_t) { return false; }
+// fused_gr.cu's AMD read, defined upstream in the HIP build only.
+bool rdna_gr_enabled() { return false; }
+void rdna_gr_read_multi(const FusedGrArgs*, int, float*, void*, unsigned long long*, int) {}
+// fused_gr.cu's profiling stamps, defined upstream with the verify windows;
+// only called with a stamp buffer, which the engine never passes.
+void gpu_stamp(unsigned long long*, int, void*) {}
 }  // namespace strata::kernels
 
 namespace {
@@ -231,6 +240,72 @@ k::GrShapes gr_shapes(int64_t n_embd, int64_t hc, int64_t hc_lr) {
     return s;
 }
 
+
+// The LM head in its GGUF form, Q6_K, against the q8_1-quantized mixer
+// output: Strata's `native_q6_k_mmvq` for one column (one row per block of
+// four warps, a warp per Q6_K block in turn), with llama.cpp's Q6_K x q8_1
+// integer chain as `iq_kernels.cu` vendors it. Half the bytes of a BF16
+// head, which matters both to the card's memory and to every decode step.
+struct HeadQ6KBlock {
+    uint8_t ql[128];
+    uint8_t qh[64];
+    int8_t scales[16];
+    __half d;
+};
+struct HeadQ81Block {
+    __half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(HeadQ6KBlock) == 210, "Q6_K block");
+static_assert(sizeof(HeadQ81Block) == 36, "q8_1 block");
+
+__device__ __forceinline__ int head_load_b2(const void* p, int i32) {
+    const uint16_t* x = static_cast<const uint16_t*>(p);
+    return x[2 * i32] | (x[2 * i32 + 1] << 16);
+}
+
+// One lane's share (iqs in [0, 32)) of a Q6_K block against the eight
+// q8_1 blocks of the same 256 values.
+__device__ __forceinline__ float head_q6k_dot(const HeadQ6KBlock* __restrict__ w,
+                                              const HeadQ81Block* __restrict__ x, int iqs) {
+    const int bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
+    const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
+    const int vh_shift = 2 * ((iqs % 16) / 8);
+    const int vl = head_load_b2(w->ql, iqs);
+    const int vh = head_load_b2(w->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
+    float sumf = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int sc = w->scales[scale_offset + 4 * i];
+        const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
+        const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+        const int vi = __vsubss4(vil | vih, 0x20202020);
+        const HeadQ81Block& q = x[bq8_offset + 2 * i];
+        const int u = reinterpret_cast<const int*>(q.qs)[iqs % 8];
+        sumf += __low2float(q.ds) * (__dp4a(vi, u, 0) * sc);
+    }
+    return __half2float(w->d) * sumf;
+}
+
+__global__ void __launch_bounds__(128, 1) head_q6k_kernel(const HeadQ6KBlock* __restrict__ w,
+                                                          const HeadQ81Block* __restrict__ x,
+                                                          float* __restrict__ y, int n_in) {
+    const int tid = 32 * int(threadIdx.y) + int(threadIdx.x);
+    const int nb = n_in / 256;
+    const HeadQ6KBlock* wr = w + size_t(blockIdx.x) * nb;
+    float sum = 0.0f;
+    for (int kbx = tid / 32; kbx < nb; kbx += 4) sum += head_q6k_dot(wr + kbx, x + 8 * kbx, tid % 32);
+    __shared__ float partial[3][32];
+    if (threadIdx.y > 0) partial[threadIdx.y - 1][threadIdx.x] = sum;
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int l = 0; l < 3; ++l) sum += partial[l][threadIdx.x];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if (threadIdx.x == 0) y[blockIdx.x] = sum;
+}
+
 }  // namespace
 
 // A QSA layer's K/V cache, in one of two forms: FP16 values (`k16`, `v16`)
@@ -270,8 +345,44 @@ void neuron_engine_configure() {
     k::native_moe_combine_set_enabled(true);
 }
 
+// Either read's workspace: `gr_read`'s, or the Q8_0 read's `lo`, `rs` and
+// its `hc * n_embd` float scratch, each 256-byte aligned.
 size_t neuron_gr_workspace_bytes(int64_t n_embd, int64_t hc, int64_t hc_lr) {
-    return k::gr_workspace_bytes(gr_shapes(n_embd, hc, hc_lr));
+    const auto up = [](size_t b) { return (b + 255) / 256 * 256; };
+    const size_t q8 = up(hc_lr * 4) + up(hc * 4) + up(hc * n_embd * 4);
+    const size_t bf16 = k::gr_workspace_bytes(gr_shapes(n_embd, hc, hc_lr));
+    return bf16 > q8 ? bf16 : q8;
+}
+
+// `neuron_gr_read` with the down and up projections in the GGUF's Q8_0
+// (Strata's STRATA_HC_Q8 read, `fused_gr_read_multi` for one token); the
+// injection stays BF16.
+int neuron_gr_read_q8(const float* residual, const float* w_norm, const void* q8_down, const void* q8_up,
+                      const uint16_t* w_inject, float eps, int64_t n_embd, int64_t hc, int64_t hc_lr, void* workspace,
+                      float* mixed, float* inject, void* stream) {
+    return guarded([&] {
+        if (!k::fused_gr_supported(n_embd, hc, hc_lr)) throw std::invalid_argument("gr_read_q8: unsupported shape");
+        const auto up = [](size_t b) { return (b + 255) / 256 * 256; };
+        char* ws = static_cast<char*>(workspace);
+        k::FusedGrArgs a;
+        a.R = residual;
+        a.w_norm = w_norm;
+        a.q8_down = static_cast<const uint8_t*>(q8_down);
+        a.q8_up = static_cast<const uint8_t*>(q8_up);
+        a.w_inject = w_inject;
+        a.eps = eps;
+        a.lo = reinterpret_cast<float*>(ws);
+        a.rs = reinterpret_cast<float*>(ws + up(hc_lr * 4));
+        a.inject_out = inject;
+        a.mixed = mixed;
+        float* xn = reinterpret_cast<float*>(ws + up(hc_lr * 4) + up(hc * 4));
+        k::fused_gr_read_multi(&a, 1, xn, stream);
+    });
+}
+
+// `n_blocks` Q8_0 blocks to BF16, for the prompt path's GEMMs.
+int neuron_hc_dequant_q8_0(const void* q8, uint16_t* bf16, int64_t n_blocks, void* stream) {
+    return guarded([&] { k::fused_gr_dequant_q8_0(static_cast<const uint8_t*>(q8), bf16, n_blocks, stream); });
 }
 
 int neuron_gr_read(const float* residual, const float* w_norm, const uint16_t* w_down, const uint16_t* w_up,
@@ -311,6 +422,18 @@ int neuron_gdn_step_norm(float* state, const float* q, const float* k_, const fl
 
 int neuron_bf16_gemv(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, void* stream) {
     return guarded([&] { k::bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); });
+}
+
+// `y = W x` for a Q6_K `w` of `n_out` rows: `x` (`n_in` f32) is quantized
+// to q8_1 into `xq` (`n_in / 32` blocks of 36 bytes) first.
+int neuron_head_q6k(const float* x, const void* w, void* xq, float* y, int64_t n_in, int64_t n_out,
+                    void* stream) {
+    return guarded([&] {
+        if (n_in % 256 != 0 || n_out <= 0 || n_out > INT32_MAX) throw std::invalid_argument("head_q6k: bad shape");
+        k::quantize_q8_1_rows(x, 1, n_in, xq, stream);
+        head_q6k_kernel<<<unsigned(n_out), dim3(32, 4), 0, (cudaStream_t) stream>>>(
+            static_cast<const HeadQ6KBlock*>(w), static_cast<const HeadQ81Block*>(xq), y, int(n_in));
+    });
 }
 
 int neuron_router_top10(const float* logits, int32_t* ids, float* weights, void* stream) {

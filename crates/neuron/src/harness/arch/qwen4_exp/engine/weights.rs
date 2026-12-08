@@ -436,6 +436,11 @@ mod device {
                 .with_context(|| format!("the GGUF has no {name}"))
         }
 
+        /// The ggml type the tensor is stored as.
+        pub fn ggml_type(&self, name: &str) -> Result<u32> {
+            Ok(self.tensor(name)?.ggml_type)
+        }
+
         /// The tensor's stored bytes. Only for the types whose size the
         /// engine knows; quantized projections use `upload_raw`.
         fn bytes(&self, name: &str, size: usize) -> Result<&[u8]> {

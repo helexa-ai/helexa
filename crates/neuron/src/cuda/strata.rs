@@ -240,6 +240,30 @@ unsafe extern "C" {
         inject: *mut f32,
         stream: *mut c_void,
     ) -> i32;
+    /// `neuron_gr_read` with `q8_down` and `q8_up` in Q8_0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn neuron_gr_read_q8(
+        residual: *const f32,
+        w_norm: *const f32,
+        q8_down: *const c_void,
+        q8_up: *const c_void,
+        w_inject: *const u16,
+        eps: f32,
+        n_embd: i64,
+        hc: i64,
+        hc_lr: i64,
+        workspace: *mut c_void,
+        mixed: *mut f32,
+        inject: *mut f32,
+        stream: *mut c_void,
+    ) -> i32;
+    /// `n_blocks` Q8_0 blocks to BF16.
+    pub fn neuron_hc_dequant_q8_0(
+        q8: *const c_void,
+        bf16: *mut u16,
+        n_blocks: i64,
+        stream: *mut c_void,
+    ) -> i32;
     #[allow(clippy::too_many_arguments)]
     pub fn neuron_gr_write(
         residual: *const f32,
@@ -289,6 +313,17 @@ unsafe extern "C" {
         y: *mut f32,
         h_k: i32,
         h_v: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    /// `y = W x` for a Q6_K `w` (`n_out` rows of `n_in`): `x` is
+    /// quantized to q8_1 into `xq` (`n_in / 32` blocks of 36 bytes) first.
+    pub fn neuron_head_q6k(
+        x: *const f32,
+        w: *const c_void,
+        xq: *mut c_void,
+        y: *mut f32,
+        n_in: i64,
+        n_out: i64,
         stream: *mut c_void,
     ) -> i32;
     pub fn neuron_bf16_gemv(
@@ -719,6 +754,8 @@ unsafe extern "C" {
     /// The read's up projection with `neuron_prefill_gr_mix_r` as its
     /// epilogue; `*launched` is 0 where the card cannot run it.
     #[allow(clippy::too_many_arguments)]
+    /// 1 when `neuron_prefill_gr_upmix` launches on the current device.
+    pub fn neuron_prefill_gr_upmix_supported() -> i32;
     pub fn neuron_prefill_gr_upmix(
         lo16: *const u16,
         w_up: *const u16,

@@ -124,6 +124,29 @@ impl PrefillQsa {
     /// `r` (`t` rows of `hc * n_embd` f32, the cells at `pos0 ..`) gains
     /// the layer's attention contribution, in place; `cache` gains the
     /// chunk's cells.
+    /// Uploads the chunk's step table for queries at cells `pos0 ..
+    /// pos0 + t`, once per chunk. The upload runs on the card's copy
+    /// engine behind every expert copy already queued there, which by the
+    /// first attention layer is tens of milliseconds of them: call this
+    /// before the chunk's first layer queues any.
+    pub fn upload_steps(&mut self, device: &CudaDevice, pos0: usize, t: usize) -> Result<()> {
+        ensure!(
+            t > 0 && t <= self.cap,
+            "a chunk of {t} tokens (capacity {})",
+            self.cap
+        );
+        let (ti, p0) = (t as i64, pos0 as i64);
+        if self.steps_for != Some((p0, ti)) {
+            self.steps_host.clear();
+            self.steps_host.resize(t * STEP, 0);
+            // SAFETY: `steps_host` holds `STEP * t` entries.
+            unsafe { ffi::neuron_prefill_qsa_steps(self.steps_host.as_mut_ptr(), p0, ti) };
+            device.memcpy_htod(&self.steps_host, &mut self.steps.slice_mut(..t * STEP))?;
+            self.steps_for = Some((p0, ti));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &mut self,
@@ -217,16 +240,7 @@ impl PrefillQsa {
             n,
         )?;
 
-        // Once per chunk: an upload on this stream queues behind every
-        // expert copy already on the card's copy engine.
-        if self.steps_for != Some((p0, ti)) {
-            self.steps_host.clear();
-            self.steps_host.resize(t * STEP, 0);
-            // SAFETY: `steps_host` holds `STEP * t` entries.
-            unsafe { ffi::neuron_prefill_qsa_steps(self.steps_host.as_mut_ptr(), p0, ti) };
-            device.memcpy_htod(&self.steps_host, &mut self.steps.slice_mut(..t * STEP))?;
-            self.steps_for = Some((p0, ti));
-        }
+        self.upload_steps(device, pos0, t)?;
 
         // SAFETY (every launch below): each pointer is a live device
         // buffer of at least the size its kernel reads or writes for `t`
