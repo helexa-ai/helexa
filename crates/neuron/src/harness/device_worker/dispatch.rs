@@ -1500,8 +1500,9 @@ fn load_dense_inner(
                 let source = native_experts.clone();
                 attach_native_decoder(&mut model, &cfg, device, native_experts, dense_source)?;
                 // Last, so a cache sized from free memory sees what the
-                // rest of the model left (#433).
+                // rest of the model left, a first request included (#433).
                 if let Some(source) = source {
+                    model.warm_native().context("warm the native engine")?;
                     source.fill().context("fill the expert cache")?;
                 }
             }
@@ -1547,14 +1548,14 @@ fn qwen4_exp_vision(
             .with_context(|| format!("open CUDA device {ordinal} for the vision tower"))?,
         _ => device.clone(),
     };
-    // SAFETY: the checkpoint files are not modified while mapped.
-    let vb = unsafe {
-        candle_nn::var_builder::ShardedSafeTensors::var_builder(safetensors_paths, dtype, &vdev)
-            .context("build the vision tower's ShardedVarBuilder")?
-    };
-    let tower =
-        crate::harness::arch::qwen3_5::vision::VisionTower::load(vcfg, vb.pp("model.visual"))
-            .context("load the qwen4_exp vision tower")?;
+    let vision = crate::harness::arch::qwen4_exp::model::Vision::new(
+        crate::harness::arch::qwen4_exp::model::VisionSource {
+            config: vcfg,
+            paths: safetensors_paths.to_vec(),
+            dtype,
+        },
+        vdev,
+    )?;
     #[cfg(feature = "cuda")]
     if let candle_core::Device::Cuda(d) = device {
         d.cuda_stream()
@@ -1567,9 +1568,7 @@ fn qwen4_exp_vision(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "qwen4_exp vision tower attached (#314)"
     );
-    Ok(Some(crate::harness::arch::qwen4_exp::model::Vision::new(
-        tower, vdev,
-    )))
+    Ok(Some(vision))
 }
 
 type ExternalExperts =

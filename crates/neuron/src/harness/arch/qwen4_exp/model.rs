@@ -41,7 +41,7 @@ use std::sync::Arc;
 
 use crate::harness::arch::qwen3_5::proj::{Proj, load_proj};
 use crate::harness::arch::qwen3_5::rope::{self, RotaryEmbedding};
-use crate::harness::arch::qwen3_5::vision::VisionTower;
+use crate::harness::arch::qwen3_5::vision::{VisionConfig, VisionTower};
 
 use super::config::{Config, TextConfig};
 use super::decoder::DecoderLayer;
@@ -204,18 +204,51 @@ fn vision_encode_bytes(patches: u64) -> u64 {
 }
 
 pub struct Vision {
-    tower: VisionTower,
+    /// The resident tower; `None` once it is loaded for each image prompt
+    /// instead ([`Qwen4ExpForCausalLM::release_candle_layers`]).
+    tower: Option<VisionTower>,
+    source: VisionSource,
     device: Device,
+    /// What the tower takes on its card, measured as it was released.
+    /// Only the native engine releases it.
+    #[cfg_attr(not(feature = "strata-kernels"), allow(dead_code))]
+    bytes: u64,
+}
+
+/// Where the tower's weights are, to load it again on demand.
+pub struct VisionSource {
+    pub config: VisionConfig,
+    pub paths: Vec<std::path::PathBuf>,
+    pub dtype: DType,
+}
+
+impl VisionSource {
+    /// The tower on `device`, read from the checkpoint.
+    pub fn load(&self, device: &Device) -> Result<VisionTower> {
+        // SAFETY: the checkpoint files are not modified while mapped.
+        let vb = unsafe {
+            candle_nn::var_builder::ShardedSafeTensors::var_builder(&self.paths, self.dtype, device)
+                .context("build the vision tower's ShardedVarBuilder")?
+        };
+        VisionTower::load(self.config.clone(), vb.pp("model.visual"))
+            .context("load the qwen4_exp vision tower")
+    }
 }
 
 impl Vision {
-    pub fn new(tower: VisionTower, device: Device) -> Self {
-        Self { tower, device }
+    pub fn new(source: VisionSource, device: Device) -> Result<Self> {
+        let tower = source.load(&device)?;
+        Ok(Self {
+            tower: Some(tower),
+            source,
+            device,
+            bytes: 0,
+        })
     }
 
     /// LM tokens per image side: patch size times merge size.
     pub fn grid_factor(&self) -> usize {
-        let c = self.tower.config();
+        let c = &self.source.config;
         c.patch_size * c.spatial_merge_size
     }
 }
@@ -519,6 +552,21 @@ impl Qwen4ExpForCausalLM {
             mb = moved >> 20,
             "embedding moved to mapped host memory for the native engine"
         );
+        // The tower serves only image prompts: on the model's card it is
+        // loaded for each one, and the cache holds its memory meanwhile.
+        if let Some(vision) = self
+            .vision
+            .as_mut()
+            .filter(|v| v.device.same_device(&self.device))
+        {
+            let before = native.decoder.free_bytes()?;
+            vision.tower = None;
+            vision.bytes = native.decoder.free_bytes()?.saturating_sub(before);
+            tracing::info!(
+                mb = vision.bytes >> 20,
+                "vision tower released; loaded for each image prompt"
+            );
+        }
         Ok(())
     }
 
@@ -792,9 +840,30 @@ impl Qwen4ExpForCausalLM {
         out
     }
 
-    /// The engine's state at `len` cells, as a candle snapshot.
+    /// The engine's state at `len` cells, as a candle snapshot, on the
+    /// card. The prompt path takes one partway through a prompt, when the
+    /// card is full: the room it lacks is borrowed from the expert cache
+    /// (#433), which the next refill then sizes around it. In host memory
+    /// it would cost the prompt a synchronous copy (~0.1 s at 16k tokens).
     #[cfg(feature = "strata-kernels")]
     fn native_snapshot(&self, native: &NativeDecode) -> Result<KvCacheSnapshot> {
+        const MORE: u64 = 512 << 20;
+        let mut tries = 0;
+        loop {
+            match self.export_native(native) {
+                Err(e) if format!("{e:#}").contains("OUT_OF_MEMORY") && tries < 8 => {
+                    tries += 1;
+                    if native.decoder.borrow_more(MORE)? == 0 {
+                        return Err(e.context("the expert cache has nothing left to lend"));
+                    }
+                }
+                out => return out,
+            }
+        }
+    }
+
+    #[cfg(feature = "strata-kernels")]
+    fn export_native(&self, native: &NativeDecode) -> Result<KvCacheSnapshot> {
         use crate::harness::arch::snapshot::LayerKvSnapshot;
         let dec = &native.decoder;
         let mut layers = Vec::with_capacity(self.num_layers);
@@ -1044,12 +1113,67 @@ impl Qwen4ExpForCausalLM {
     /// The tower's output for one preprocessed `(3, H, W)` image, on the
     /// model's device: `(H/f * W/f, hidden_size)`.
     pub fn encode_image(&self, pixels: &Tensor) -> Result<Tensor> {
+        self.encode_images(std::slice::from_ref(pixels))?
+            .pop()
+            .context("no image encoded")
+    }
+
+    /// Each image's tower output, on the model's device. A tower that is
+    /// not resident is loaded for these images and dropped after them,
+    /// on memory borrowed from the expert cache (#433).
+    fn encode_images(&self, images: &[Tensor]) -> Result<Vec<Tensor>> {
         let vision = self
             .vision
             .as_ref()
             .context("this model was loaded without its vision tower")?;
+        // The tower runs in candle, outside the engine's prompt path, so
+        // the room it needs is borrowed first; the prompt that follows
+        // returns it.
+        #[cfg(feature = "strata-kernels")]
+        if let Some(native) = &self.native {
+            let patch = vision.source.config.patch_size;
+            let largest = images
+                .iter()
+                .map(|t| t.dims3().map(|(_, h, w)| (h / patch) * (w / patch)))
+                .collect::<candle_core::Result<Vec<_>>>()?
+                .into_iter()
+                .max()
+                .unwrap_or(0) as u64;
+            let tower = if vision.tower.is_some() {
+                0
+            } else {
+                vision.bytes
+            };
+            native
+                .decoder
+                .borrow(tower + vision_encode_bytes(largest))?;
+        }
+        let loaded;
+        let tower = match &vision.tower {
+            Some(t) => t,
+            None => {
+                let started = std::time::Instant::now();
+                loaded = vision.source.load(&vision.device)?;
+                tracing::debug!(
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "vision tower loaded for an image prompt"
+                );
+                &loaded
+            }
+        };
+        images
+            .iter()
+            .enumerate()
+            .map(|(i, img)| {
+                self.encode_on(vision, tower, img)
+                    .with_context(|| format!("encode image {i}"))
+            })
+            .collect()
+    }
+
+    fn encode_on(&self, vision: &Vision, tower: &VisionTower, pixels: &Tensor) -> Result<Tensor> {
         if vision.device.same_device(&self.device) {
-            return vision.tower.forward(pixels);
+            return tower.forward(pixels);
         }
         // Cross through host memory, not candle's card-to-card copy. That
         // copy is a device-to-device memcpy issued on the destination's
@@ -1062,7 +1186,7 @@ impl Qwen4ExpForCausalLM {
         self.device.synchronize()?;
         let on_tower = pixels.to_device(&Device::Cpu)?.to_device(&vision.device)?;
         vision.device.synchronize()?;
-        let embeds = vision.tower.forward(&on_tower)?;
+        let embeds = tower.forward(&on_tower)?;
         vision.device.synchronize()?;
         let out = embeds.to_device(&Device::Cpu)?.to_device(&self.device)?;
         self.device.synchronize()?;
@@ -1100,28 +1224,7 @@ impl Qwen4ExpForCausalLM {
         let factor = self
             .vision_grid_factor()
             .context("this model was loaded without its vision tower")?;
-        // The tower runs in candle, outside the engine's prompt path, so
-        // the room it needs is borrowed from the expert cache first
-        // (#433); the prompt that follows returns it.
-        #[cfg(feature = "strata-kernels")]
-        if let (Some(native), Some(vision)) = (&self.native, &self.vision) {
-            let patch = vision.tower.config().patch_size;
-            let largest = image_pixels
-                .iter()
-                .map(|t| t.dims3().map(|(_, h, w)| (h / patch) * (w / patch)))
-                .collect::<candle_core::Result<Vec<_>>>()?
-                .into_iter()
-                .max()
-                .unwrap_or(0) as u64;
-            native.decoder.borrow(vision_encode_bytes(largest))?;
-        }
-        let mut rows = Vec::with_capacity(image_pixels.len());
-        for (i, img) in image_pixels.iter().enumerate() {
-            rows.push(
-                self.encode_image(img)
-                    .with_context(|| format!("encode image {i}"))?,
-            );
-        }
+        let rows = self.encode_images(image_pixels)?;
         let image_embeds = Tensor::cat(&rows, 0)?;
         let grids = image_pixels
             .iter()
@@ -1329,8 +1432,6 @@ impl Qwen4ExpForCausalLM {
     /// vision-induced skew, so the field is recorded as zero. When the
     /// vision tower lands (#314) that stops being true.
     pub fn snapshot_kv_cache(&self) -> candle_core::Result<KvCacheSnapshot> {
-        // While the native engine holds the sequence, candle's state stops
-        // at the hand-over: a snapshot of it would be stale.
         // While the native engine holds the sequence, the snapshot is its
         // state: candle's stopped at the hand-over (or never started).
         #[cfg(feature = "strata-kernels")]
@@ -1454,6 +1555,31 @@ impl Qwen4ExpForCausalLM {
         self.embed_tokens
             .as_ref()
             .context("the embedding was handed to the native engine (NEURON_NATIVE_ONLY)")
+    }
+
+    /// A short prompt and one decode step on the native engine, then a
+    /// clean slate. What a first request takes from the driver outside
+    /// the device pool (kernel modules loaded on first use, the decode
+    /// step's graph, library workspaces: ~0.7 GB on a 5090) is taken
+    /// here, before the expert cache sizes itself from free memory
+    /// (#433); a cache filled first leaves the first step without it.
+    #[cfg(feature = "strata-kernels")]
+    pub fn warm_native(&mut self) -> Result<()> {
+        if self.native.is_none() {
+            return Ok(());
+        }
+        const PROMPT: usize = 16;
+        let started = std::time::Instant::now();
+        self.forward(&Tensor::new(&[[1u32; PROMPT]], &self.device)?, 0)
+            .context("warm-up prompt")?;
+        self.forward(&Tensor::new(&[[1u32]], &self.device)?, PROMPT)
+            .context("warm-up decode step")?;
+        self.clear_kv_cache()?;
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "native engine warmed before the expert cache fills"
+        );
+        Ok(())
     }
 
     pub fn clear_kv_cache(&mut self) -> Result<()> {

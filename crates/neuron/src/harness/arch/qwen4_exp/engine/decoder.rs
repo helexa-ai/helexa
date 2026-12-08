@@ -681,6 +681,12 @@ impl NativeDecoder {
         Ok(())
     }
 
+    /// Lends `bytes` more of the expert cache, past what is free; returns
+    /// what it lent (0 once there is nothing left).
+    pub fn borrow_more(&self, bytes: u64) -> Result<u64> {
+        Ok(self.experts.lend(bytes)?)
+    }
+
     /// Moves the embedding into mapped host memory (#433), returning the
     /// bytes it held on the card. A step reads one row of it and a
     /// prompt a row per token, which the bus carries in microseconds and
@@ -703,7 +709,7 @@ impl NativeDecoder {
 
     /// The card's free memory once the device pool has returned what it
     /// keeps unused.
-    fn free_bytes(&self) -> Result<u64> {
+    pub fn free_bytes(&self) -> Result<u64> {
         trim_default_pool(&self.device)?;
         let (free, _) = candle_core::cuda_backend::cudarc::driver::result::mem_get_info()
             .map_err(|e| anyhow::anyhow!("mem_get_info: {e}"))?;
@@ -727,7 +733,15 @@ impl NativeDecoder {
         };
         let buffers = per_token * cap as u64 + MARGIN;
         let started = std::time::Instant::now();
+        let (high, now) =
+            crate::harness::arch::qwen4_exp::native_experts::pool_high_water(&self.device)?;
         let mut free = self.free_bytes()?;
+        tracing::debug!(
+            high_mb = high >> 20,
+            now_mb = now >> 20,
+            free_mb = free >> 20,
+            "device pool since the refill"
+        );
         let ring_slots = self.ring_slots(cap, buffers.saturating_sub(free) / slot.max(1));
         let ring = ring_slots as u64 * slot;
         let need = ring + buffers;
