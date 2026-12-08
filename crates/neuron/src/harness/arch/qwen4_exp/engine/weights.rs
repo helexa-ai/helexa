@@ -183,6 +183,7 @@ mod device {
     use memmap2::Mmap;
 
     use super::{GGML_BF16, GGML_F16, GGML_F32, f32_to_bf16, f32_to_f16, tensor_bytes, to_f32};
+    use crate::cuda::strata as ffi;
     use crate::harness::arch::qwen4_exp::gguf_dense::GgufDenseSource;
     use crate::harness::arch::qwen4_exp::gguf_index::{GgufIndex, GgufTensor};
 
@@ -194,6 +195,26 @@ mod device {
         Shared(Arc<CudaSlice<u8>>),
         /// One of candle's own tensors (the embedding, the LM head).
         Tensor(candle_core::Tensor),
+        /// Page-locked host memory the device reads over the bus.
+        Mapped(MappedHost),
+    }
+
+    /// Mapped host memory: `host` for the CPU, `device` for kernels.
+    struct MappedHost {
+        host: *mut std::ffi::c_void,
+        device: u64,
+    }
+
+    // SAFETY: written once while it is made, then only read, by kernels.
+    unsafe impl Send for MappedHost {}
+    // SAFETY: as above.
+    unsafe impl Sync for MappedHost {}
+
+    impl Drop for MappedHost {
+        fn drop(&mut self) {
+            // SAFETY: from `neuron_strata_host_alloc_mapped`, freed once.
+            unsafe { ffi::neuron_strata_pinned_free(self.host) };
+        }
     }
 
     /// A tensor on the device, in whatever form it was uploaded.
@@ -210,6 +231,7 @@ mod device {
             match &self.buf {
                 Backing::Owned(s) => s.device_ptr(s.stream()).0,
                 Backing::Shared(s) => s.device_ptr(s.stream()).0,
+                Backing::Mapped(m) => m.device,
                 Backing::Tensor(t) => {
                     let (storage, layout) = t.storage_and_layout();
                     let candle_core::Storage::Cuda(storage) = &*storage else {
@@ -254,6 +276,53 @@ mod device {
 
         pub fn values(&self) -> usize {
             self.dims.iter().product::<u64>() as usize
+        }
+
+        /// Bytes the tensor occupies.
+        pub fn bytes(&self) -> Result<usize> {
+            tensor_bytes(self.ggml_type, self.values())
+                .with_context(|| format!("no size for ggml type {}", self.ggml_type))
+        }
+
+        /// The same tensor in page-locked host memory mapped into the
+        /// device's address space, for tables a kernel reads a few rows
+        /// of at a time: the card's memory is worth more holding experts.
+        pub fn to_mapped_host(&self, device: &CudaDevice) -> Result<Self> {
+            let bytes = self.bytes()?;
+            // SAFETY: returns null or `bytes` of mapped host memory.
+            let host = unsafe { ffi::neuron_strata_host_alloc_mapped(bytes) };
+            ensure!(
+                !host.is_null(),
+                "cannot pin {bytes} bytes of host memory (raise LimitMEMLOCK)"
+            );
+            // Owned from here, so an error below frees it.
+            let mut mapped = MappedHost { host, device: 0 };
+            // SAFETY: `host` came from the mapped allocation above.
+            mapped.device = unsafe { ffi::neuron_strata_host_device_ptr(host) };
+            ensure!(
+                mapped.device != 0,
+                "the device cannot address mapped host memory"
+            );
+            let stream = device.cuda_stream();
+            // SAFETY: both ranges are `bytes` long; the copy is waited for
+            // before `self` can go.
+            let status = unsafe {
+                ffi::neuron_strata_copy_to_host(
+                    host,
+                    self.address() as *const std::ffi::c_void,
+                    bytes,
+                    stream.cu_stream() as *mut std::ffi::c_void,
+                )
+            };
+            ensure!(status == 0, "copy to host failed with CUDA status {status}");
+            stream
+                .synchronize()
+                .map_err(|e| anyhow::anyhow!("synchronize: {e}"))?;
+            Ok(Self {
+                buf: Backing::Mapped(mapped),
+                ggml_type: self.ggml_type,
+                dims: self.dims.clone(),
+            })
         }
     }
 
