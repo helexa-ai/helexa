@@ -14,7 +14,7 @@ use anyhow::{Result, ensure};
 use candle_core::CudaDevice;
 use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr};
 
-use super::gdn::{GdnShapes, check};
+use super::gdn::{self, GdnShapes, check};
 use super::weights::{DeviceTensor, Gguf};
 use crate::cuda::strata as ffi;
 use crate::harness::arch::qwen4_exp::native_experts::GgufExpertSource;
@@ -74,8 +74,8 @@ impl MoeWeights {
         let wide = s.hc * s.n_embd;
         let w = Self {
             hc_norm: gguf.upload_f32(&name("hc_ffn_norm.weight"))?,
-            hc_down: gguf.upload_bf16(&name("hc_ffn_down.weight"))?,
-            hc_up: gguf.upload_bf16(&name("hc_ffn_up.weight"))?,
+            hc_down: gdn::hc_projection(gguf, &name("hc_ffn_down.weight"))?,
+            hc_up: gdn::hc_projection(gguf, &name("hc_ffn_up.weight"))?,
             hc_inject: gguf.upload_bf16(&name("hc_ffn_inject.weight"))?,
             router: gguf.upload_bf16(&name("ffn_gate_inp.weight"))?,
             shared_gate: projection("ffn_gate_shexp.weight", s.n_embd, m.n_ff)?,
@@ -202,19 +202,16 @@ pub fn forward(
     // and `MoeWeights`, and every launch is on `stream`.
     unsafe {
         check(
-            ffi::neuron_gr_read(
-                residual as *const f32,
-                w.hc_norm.address() as *const f32,
-                w.hc_down.address() as *const u16,
-                w.hc_up.address() as *const u16,
-                w.hc_inject.address() as *const u16,
-                s.eps,
-                n_embd,
-                hc,
-                hc_lr,
-                address(&sc.gr) as *mut c_void,
-                address(&sc.mixed) as *mut f32,
-                address(&sc.inject) as *mut f32,
+            gdn::hc_read(
+                residual,
+                &w.hc_norm,
+                &w.hc_down,
+                &w.hc_up,
+                &w.hc_inject,
+                s,
+                address(&sc.gr),
+                address(&sc.mixed),
+                address(&sc.inject),
                 stream,
             ),
             "ffn gr_read",

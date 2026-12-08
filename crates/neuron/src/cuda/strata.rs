@@ -240,6 +240,30 @@ unsafe extern "C" {
         inject: *mut f32,
         stream: *mut c_void,
     ) -> i32;
+    /// `neuron_gr_read` with `q8_down` and `q8_up` in Q8_0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn neuron_gr_read_q8(
+        residual: *const f32,
+        w_norm: *const f32,
+        q8_down: *const c_void,
+        q8_up: *const c_void,
+        w_inject: *const u16,
+        eps: f32,
+        n_embd: i64,
+        hc: i64,
+        hc_lr: i64,
+        workspace: *mut c_void,
+        mixed: *mut f32,
+        inject: *mut f32,
+        stream: *mut c_void,
+    ) -> i32;
+    /// `n_blocks` Q8_0 blocks to BF16.
+    pub fn neuron_hc_dequant_q8_0(
+        q8: *const c_void,
+        bf16: *mut u16,
+        n_blocks: i64,
+        stream: *mut c_void,
+    ) -> i32;
     #[allow(clippy::too_many_arguments)]
     pub fn neuron_gr_write(
         residual: *const f32,

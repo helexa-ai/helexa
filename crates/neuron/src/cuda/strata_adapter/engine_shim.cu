@@ -19,6 +19,8 @@
 
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/fused_gdn.hpp"
+#include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -46,6 +48,12 @@ bool& pdl_scope() {
 }
 bool pdl_supported() { return false; }
 bool pdl_launch_ok(const void*, cudaStream_t) { return false; }
+// fused_gr.cu's AMD read, defined upstream in the HIP build only.
+bool rdna_gr_enabled() { return false; }
+void rdna_gr_read_multi(const FusedGrArgs*, int, float*, void*, unsigned long long*, int) {}
+// fused_gr.cu's profiling stamps, defined upstream with the verify windows;
+// only called with a stamp buffer, which the engine never passes.
+void gpu_stamp(unsigned long long*, int, void*) {}
 }  // namespace strata::kernels
 
 namespace {
@@ -337,8 +345,44 @@ void neuron_engine_configure() {
     k::native_moe_combine_set_enabled(true);
 }
 
+// Either read's workspace: `gr_read`'s, or the Q8_0 read's `lo`, `rs` and
+// its `hc * n_embd` float scratch, each 256-byte aligned.
 size_t neuron_gr_workspace_bytes(int64_t n_embd, int64_t hc, int64_t hc_lr) {
-    return k::gr_workspace_bytes(gr_shapes(n_embd, hc, hc_lr));
+    const auto up = [](size_t b) { return (b + 255) / 256 * 256; };
+    const size_t q8 = up(hc_lr * 4) + up(hc * 4) + up(hc * n_embd * 4);
+    const size_t bf16 = k::gr_workspace_bytes(gr_shapes(n_embd, hc, hc_lr));
+    return bf16 > q8 ? bf16 : q8;
+}
+
+// `neuron_gr_read` with the down and up projections in the GGUF's Q8_0
+// (Strata's STRATA_HC_Q8 read, `fused_gr_read_multi` for one token); the
+// injection stays BF16.
+int neuron_gr_read_q8(const float* residual, const float* w_norm, const void* q8_down, const void* q8_up,
+                      const uint16_t* w_inject, float eps, int64_t n_embd, int64_t hc, int64_t hc_lr, void* workspace,
+                      float* mixed, float* inject, void* stream) {
+    return guarded([&] {
+        if (!k::fused_gr_supported(n_embd, hc, hc_lr)) throw std::invalid_argument("gr_read_q8: unsupported shape");
+        const auto up = [](size_t b) { return (b + 255) / 256 * 256; };
+        char* ws = static_cast<char*>(workspace);
+        k::FusedGrArgs a;
+        a.R = residual;
+        a.w_norm = w_norm;
+        a.q8_down = static_cast<const uint8_t*>(q8_down);
+        a.q8_up = static_cast<const uint8_t*>(q8_up);
+        a.w_inject = w_inject;
+        a.eps = eps;
+        a.lo = reinterpret_cast<float*>(ws);
+        a.rs = reinterpret_cast<float*>(ws + up(hc_lr * 4));
+        a.inject_out = inject;
+        a.mixed = mixed;
+        float* xn = reinterpret_cast<float*>(ws + up(hc_lr * 4) + up(hc * 4));
+        k::fused_gr_read_multi(&a, 1, xn, stream);
+    });
+}
+
+// `n_blocks` Q8_0 blocks to BF16, for the prompt path's GEMMs.
+int neuron_hc_dequant_q8_0(const void* q8, uint16_t* bf16, int64_t n_blocks, void* stream) {
+    return guarded([&] { k::fused_gr_dequant_q8_0(static_cast<const uint8_t*>(q8), bf16, n_blocks, stream); });
 }
 
 int neuron_gr_read(const float* residual, const float* w_norm, const uint16_t* w_down, const uint16_t* w_up,

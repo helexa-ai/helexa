@@ -25,7 +25,7 @@ use anyhow::{Result, bail, ensure};
 use candle_core::CudaDevice;
 use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr};
 
-use super::weights::{DeviceTensor, Gguf};
+use super::weights::{DeviceTensor, GGML_Q8_0, Gguf};
 use crate::cuda::strata as ffi;
 
 const Q8_1_BLOCK_VALUES: usize = 32;
@@ -99,6 +99,78 @@ pub struct GdnWeights {
     pub(crate) ssm_a: DeviceTensor,
 }
 
+/// A hyper-connection down or up projection: the GGUF's Q8_0 as stored,
+/// which the read takes directly and the prompt path dequantizes per use
+/// (Strata's STRATA_HC_Q8); BF16 otherwise, or with NEURON_HC_Q8=0 for an
+/// A/B.
+pub(crate) fn hc_projection(gguf: &Gguf, name: &str) -> Result<DeviceTensor> {
+    if gguf.ggml_type(name)? == GGML_Q8_0 && std::env::var("NEURON_HC_Q8").as_deref() != Ok("0") {
+        gguf.upload_raw(name, row_bytes)
+    } else {
+        gguf.upload_bf16(name)
+    }
+}
+
+/// The hyper-connection read of one residual row, on the kernel the
+/// projections' form takes. Returns the launch status.
+///
+/// # Safety
+/// `residual` is `hc * n_embd` f32, `workspace` holds
+/// `neuron_gr_workspace_bytes`, `mixed` `n_embd` f32 and `inject` `hc`
+/// f32, all live device buffers; `stream` is the device's.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn hc_read(
+    residual: u64,
+    norm: &DeviceTensor,
+    down: &DeviceTensor,
+    up: &DeviceTensor,
+    inject: &DeviceTensor,
+    s: &GdnShapes,
+    workspace: u64,
+    mixed: u64,
+    inject_out: u64,
+    stream: *mut c_void,
+) -> i32 {
+    let (n_embd, hc, hc_lr) = (s.n_embd as i64, s.hc as i64, s.hc_lr as i64);
+    // SAFETY: as the caller guarantees; the weights are the checked
+    // shapes, in the form each kernel reads.
+    unsafe {
+        if down.ggml_type == GGML_Q8_0 && up.ggml_type == GGML_Q8_0 {
+            ffi::neuron_gr_read_q8(
+                residual as *const f32,
+                norm.address() as *const f32,
+                down.address() as *const c_void,
+                up.address() as *const c_void,
+                inject.address() as *const u16,
+                s.eps,
+                n_embd,
+                hc,
+                hc_lr,
+                workspace as *mut c_void,
+                mixed as *mut f32,
+                inject_out as *mut f32,
+                stream,
+            )
+        } else {
+            ffi::neuron_gr_read(
+                residual as *const f32,
+                norm.address() as *const f32,
+                down.address() as *const u16,
+                up.address() as *const u16,
+                inject.address() as *const u16,
+                s.eps,
+                n_embd,
+                hc,
+                hc_lr,
+                workspace as *mut c_void,
+                mixed as *mut f32,
+                inject_out as *mut f32,
+                stream,
+            )
+        }
+    }
+}
+
 fn row_bytes(ggml_type: u32, n: u64) -> usize {
     // SAFETY: a pure function of its arguments.
     unsafe { ffi::neuron_strata_row_bytes(ggml_type as i32, n as i64) }
@@ -127,8 +199,8 @@ impl GdnWeights {
         let wide = s.hc * s.n_embd;
         let weights = Self {
             hc_norm: gguf.upload_f32(&name("hc_attn_norm.weight"))?,
-            hc_down: gguf.upload_bf16(&name("hc_attn_down.weight"))?,
-            hc_up: gguf.upload_bf16(&name("hc_attn_up.weight"))?,
+            hc_down: hc_projection(gguf, &name("hc_attn_down.weight"))?,
+            hc_up: hc_projection(gguf, &name("hc_attn_up.weight"))?,
             hc_inject: gguf.upload_bf16(&name("hc_attn_inject.weight"))?,
             qkv: projection("attn_qkv.weight", s.n_embd, s.channels())?,
             gate: projection("attn_gate.weight", s.n_embd, s.value())?,
@@ -270,19 +342,16 @@ pub fn forward(
     // `GdnState` and `GdnWeights`, and every launch is on `stream`.
     unsafe {
         check(
-            ffi::neuron_gr_read(
-                residual as *const f32,
-                w.hc_norm.address() as *const f32,
-                w.hc_down.address() as *const u16,
-                w.hc_up.address() as *const u16,
-                w.hc_inject.address() as *const u16,
-                s.eps,
-                n_embd,
-                hc,
-                hc_lr,
-                address(&sc.gr) as *mut c_void,
-                address(&sc.mixed) as *mut f32,
-                address(&sc.inject) as *mut f32,
+            hc_read(
+                residual,
+                &w.hc_norm,
+                &w.hc_down,
+                &w.hc_up,
+                &w.hc_inject,
+                s,
+                address(&sc.gr),
+                address(&sc.mixed),
+                address(&sc.inject),
                 stream,
             ),
             "gr_read",

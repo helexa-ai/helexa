@@ -22,7 +22,7 @@ use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr};
 
 use super::gdn::GdnShapes;
 use super::prefill_moe::{Elem, check, gemm};
-use super::weights::DeviceTensor;
+use super::weights::{DeviceTensor, GGML_Q8_0};
 use crate::cuda::strata as ffi;
 
 fn address<T>(slice: &CudaSlice<T>) -> u64 {
@@ -37,6 +37,34 @@ const UPMIX_MIN_T: usize = 33;
 const N_EMBD: usize = 2560;
 const HC: usize = 4;
 const HC_LR: usize = 320;
+
+/// The address of `w` in BF16: `w` itself, or for a Q8_0 `w` the BF16
+/// values in `scratch` (`w`'s size), dequantized on `stream` first.
+fn bf16_view(w: &DeviceTensor, scratch: &CudaSlice<u16>, stream: *mut c_void) -> Result<u64> {
+    if w.ggml_type != GGML_Q8_0 {
+        return Ok(w.address());
+    }
+    let n = w.values();
+    ensure!(
+        n.is_multiple_of(32) && n <= scratch.len(),
+        "a Q8_0 projection of {n} values for a {}-value scratch",
+        scratch.len()
+    );
+    // SAFETY: `w` holds `n / 32` Q8_0 blocks and `scratch` room for `n`
+    // BF16 values, both on the device `stream` belongs to.
+    unsafe {
+        check(
+            ffi::neuron_hc_dequant_q8_0(
+                w.address() as *const c_void,
+                address(scratch) as *mut u16,
+                (n / 32) as i64,
+                stream,
+            ),
+            "hc dequant",
+        )?;
+    }
+    Ok(address(scratch))
+}
 
 /// One half's hyper-connection weights, as the decode engine holds them.
 #[derive(Clone, Copy)]
@@ -63,6 +91,11 @@ pub struct ChunkHc {
     mixed16: CudaSlice<u16>,
     mixed_h: CudaSlice<u16>,
     bo: CudaSlice<f32>,
+    /// A half's down and up projections in BF16, when the engine holds
+    /// them as Q8_0: dequantized for each read, as Strata's prompt path
+    /// does, since the GEMMs take BF16.
+    down16: CudaSlice<u16>,
+    up16: CudaSlice<u16>,
     /// The norm weights the last write normalized its rows with, when it
     /// did: `rs` and `xn16` then hold the next read's normalization.
     normed: Option<u64>,
@@ -98,6 +131,8 @@ impl ChunkHc {
             mixed16: device.alloc_zeros(cap * n)?,
             mixed_h: device.alloc_zeros(cap * n)?,
             bo: device.alloc_zeros(cap * n)?,
+            down16: device.alloc_zeros(s.hc_lr * wide)?,
+            up16: device.alloc_zeros(wide * s.hc_lr)?,
             normed: None,
             fused,
         })
@@ -141,6 +176,8 @@ impl ChunkHc {
         let stream = device.cuda_stream().cu_stream() as *mut c_void;
         let wide = s.hc * s.n_embd;
         let ti = t as i64;
+        let down = bf16_view(w.down, &self.down16, stream)?;
+        let up = bf16_view(w.up, &self.up16, stream)?;
         // SAFETY (every launch below): each pointer is a live device
         // buffer of at least the size its kernel reads or writes for `t`
         // rows (allocated for `cap >= t` in `new`, or a decode-engine
@@ -166,7 +203,7 @@ impl ChunkHc {
                 device,
                 Elem::Bf16,
                 address(&self.xn16),
-                w.down.address(),
+                down,
                 address(&self.lo),
                 t,
                 s.hc_lr,
@@ -196,7 +233,7 @@ impl ChunkHc {
                 check(
                     ffi::neuron_prefill_gr_upmix(
                         address(&self.lo16) as *const u16,
-                        w.up.address() as *const u16,
+                        up as *const u16,
                         r as *const f32,
                         address(&self.rs) as *const f32,
                         w.norm.address() as *const f32,
@@ -221,7 +258,7 @@ impl ChunkHc {
                 device,
                 Elem::Bf16,
                 address(&self.lo16),
-                w.up.address(),
+                up,
                 address(&self.gated),
                 t,
                 wide,

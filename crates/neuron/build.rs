@@ -124,6 +124,7 @@ fn build_strata_kernels(build_dir: &std::path::Path) {
         "native_gr_norm",
         "native_gr_postops",
         "gr",
+        "fused_gr",
         "native_router",
         "native_rope",
         "native_moe",
