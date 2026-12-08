@@ -91,6 +91,7 @@ impl PrefillGdn {
         s: &GdnShapes,
         r: u64,
         t: usize,
+        cut: Option<(usize, &mut GdnState)>,
     ) -> Result<()> {
         ensure!(
             t > 0 && t <= self.cap,
@@ -170,34 +171,75 @@ impl PrefillGdn {
                 ),
                 "gdn gates",
             )?;
-            check(
-                ffi::neuron_prefill_gdn_conv(
-                    address(&state.conv) as *mut f32,
-                    address(&self.qkv) as *const f32,
-                    w.conv.address() as *const f32,
-                    address(&self.h) as *mut f32,
-                    ti,
-                    s.eps,
-                    stream,
-                ),
-                "gdn conv",
-            )?;
-            check(
-                ffi::neuron_prefill_gdn_recurrence(
-                    address(&state.recurrent) as *mut f32,
-                    address(&self.h) as *const f32,
-                    address(&self.gate) as *const f32,
-                    address(&self.beta) as *const f32,
-                    address(&self.z) as *const f32,
-                    w.norm.address() as *const f32,
-                    s.eps,
-                    address(&self.y) as *mut f32,
-                    address(&self.y16) as *mut u16,
-                    ti,
-                    stream,
-                ),
-                "gdn recurrence",
-            )?;
+        }
+        // The conv and the recurrence carry the sequence's state from token
+        // to token. With a cut at `k`, each runs over the tokens before it,
+        // the state is copied aside (a prefix snapshot's), and each runs on
+        // over the rest from there.
+        let (k, mut stash) = match cut {
+            Some((k, st)) => (k.min(t), Some(st)),
+            None => (t, None),
+        };
+        let spans = [(0, k), (k, t)];
+        let f32b = std::mem::size_of::<f32>() as u64;
+        for &(a, b) in &spans {
+            if b > a {
+                let rows = (b - a) as i64;
+                // SAFETY: as above, with every buffer offset by `a` rows of
+                // its own width, so the span `a..b` stays inside the `t`.
+                unsafe {
+                    check(
+                        ffi::neuron_prefill_gdn_conv(
+                            address(&state.conv) as *mut f32,
+                            (address(&self.qkv) + (a * c) as u64 * f32b) as *const f32,
+                            w.conv.address() as *const f32,
+                            (address(&self.h) + (a * c) as u64 * f32b) as *mut f32,
+                            rows,
+                            s.eps,
+                            stream,
+                        ),
+                        "gdn conv",
+                    )?;
+                }
+            }
+            if a == 0
+                && let Some(st) = stash.as_deref_mut()
+            {
+                device
+                    .cuda_stream()
+                    .memcpy_dtod(&state.conv, &mut st.conv)?;
+            }
+        }
+        for &(a, b) in &spans {
+            if b > a {
+                let rows = (b - a) as i64;
+                // SAFETY: as for the conv.
+                unsafe {
+                    check(
+                        ffi::neuron_prefill_gdn_recurrence(
+                            address(&state.recurrent) as *mut f32,
+                            (address(&self.h) + (a * c) as u64 * f32b) as *const f32,
+                            (address(&self.gate) + (a * hv) as u64 * f32b) as *const f32,
+                            (address(&self.beta) + (a * hv) as u64 * f32b) as *const f32,
+                            (address(&self.z) + (a * v) as u64 * f32b) as *const f32,
+                            w.norm.address() as *const f32,
+                            s.eps,
+                            (address(&self.y) + (a * v) as u64 * f32b) as *mut f32,
+                            (address(&self.y16) + (a * v * 2) as u64) as *mut u16,
+                            rows,
+                            stream,
+                        ),
+                        "gdn recurrence",
+                    )?;
+                }
+            }
+            if a == 0
+                && let Some(st) = stash.as_deref_mut()
+            {
+                device
+                    .cuda_stream()
+                    .memcpy_dtod(&state.recurrent, &mut st.recurrent)?;
+            }
         }
 
         // ---- out, and the hyper-connection write

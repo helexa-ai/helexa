@@ -134,6 +134,19 @@ pub struct NativeDecoder {
     /// An image prompt's M-RoPE positions, `[max_len][3]` (t, h, w),
     /// allocated by the first one.
     mrope: Option<CudaSlice<i32>>,
+    /// The state at the last prompt's cut, from [`Self::prefill_cut`].
+    cut: Option<CutState>,
+}
+
+/// The sequence's state at a cut inside a prompt, copied aside as the
+/// prompt's single pass goes by it: what a prefix snapshot of the
+/// prompt's first `at` cells holds. Attention keeps every cell, so only
+/// the state a later token overwrites is copied: each linear-attention
+/// layer's conv and recurrence, and PLE's conv history.
+struct CutState {
+    at: usize,
+    linear: Vec<Option<GdnState>>,
+    ple: CudaSlice<f32>,
 }
 
 /// What an image prompt adds to [`NativeDecoder::prefill_with_images`].
@@ -279,6 +292,7 @@ impl NativeDecoder {
             host_step: HostStep(host),
             vocab: cfg.vocab_size,
             prefill: None,
+            cut: None,
             prefill_bytes: None,
             mrope: None,
             ple: PleNative::load(gguf, ple_layers[0], &s)?,
@@ -542,7 +556,56 @@ impl NativeDecoder {
         ngram: &Tensor,
         chunk: usize,
     ) -> Result<()> {
-        self.prefill_inner(ids, pos0, ngram, chunk, None)
+        self.prefill_inner(ids, pos0, ngram, chunk, None, None)
+    }
+
+    /// [`Self::prefill`] in one pass, keeping the state at `cut` tokens
+    /// into `ids` aside, for a prefix snapshot of `pos0 + cut` cells
+    /// ([`Self::cut_len`] and the `export_cut_*` methods). Prefilling the
+    /// two parts in turn costs a second pass over every layer, whose
+    /// experts the first pass's lending left mostly off the card.
+    pub fn prefill_cut(
+        &mut self,
+        ids: &[u32],
+        pos0: usize,
+        ngram: &Tensor,
+        chunk: usize,
+        cut: usize,
+    ) -> Result<()> {
+        ensure!(
+            cut > 0 && cut < ids.len(),
+            "a cut at {cut} of {} tokens",
+            ids.len()
+        );
+        self.cut = None;
+        let mut linear = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            linear.push(match &layer.mixer {
+                Mixer::Linear(_, st) => Some(GdnState {
+                    recurrent: self.device.alloc_zeros::<f32>(st.recurrent.len())?,
+                    conv: self.device.alloc_zeros::<f32>(st.conv.len())?,
+                }),
+                Mixer::Full(..) => None,
+            });
+        }
+        let mut state = CutState {
+            at: pos0 + cut,
+            linear,
+            ple: self.ple.alloc_history(&self.device)?,
+        };
+        self.prefill_inner(ids, pos0, ngram, chunk, None, Some((cut, &mut state)))?;
+        self.cut = Some(state);
+        Ok(())
+    }
+
+    /// The cells the last [`Self::prefill_cut`] kept a state for.
+    pub fn cut_len(&self) -> Option<usize> {
+        self.cut.as_ref().map(|c| c.at)
+    }
+
+    /// Drops the state kept at a cut.
+    pub fn clear_cut(&mut self) {
+        self.cut = None;
     }
 
     /// [`Self::prefill`] for a prompt with images, from cell 0 of a reset
@@ -590,7 +653,7 @@ impl NativeDecoder {
         self.device
             .memcpy_htod(&flat, &mut table.slice_mut(..flat.len()))?;
         let _installed = MropeInstalled::install(table);
-        self.prefill_inner(ids, 0, ngram, chunk, Some(images))
+        self.prefill_inner(ids, 0, ngram, chunk, Some(images), None)
     }
 
     fn prefill_inner(
@@ -600,6 +663,7 @@ impl NativeDecoder {
         ngram: &Tensor,
         chunk: usize,
         images: Option<&PromptImages<'_>>,
+        cut: Option<(usize, &mut CutState)>,
     ) -> Result<()> {
         ensure!(!ids.is_empty(), "an empty prefill");
         ensure!(self.a.rope_delta == 0, "the native prefill takes text only");
@@ -630,7 +694,7 @@ impl NativeDecoder {
             self.prefill = None;
             self.prefill = Some(self.prefill_buffers_borrowed(want)?);
         }
-        let ran = self.prefill_chunks(ids, pos0, rows, images);
+        let ran = self.prefill_chunks(ids, pos0, rows, images, cut);
         // The buffers are a prompt's alone. The expert cache gets back
         // what it lent them at the next step's `adapt` (#433), after the
         // first token rather than before it.
@@ -644,6 +708,7 @@ impl NativeDecoder {
         pos0: usize,
         rows: u64,
         images: Option<&PromptImages<'_>>,
+        mut cut: Option<(usize, &mut CutState)>,
     ) -> Result<()> {
         let cap = self.prefill.as_ref().context("no prompt buffers")?.cap;
         let images = match images {
@@ -659,7 +724,12 @@ impl NativeDecoder {
                 token_id: i.token_id,
                 at: at + (image_row * self.s.n_embd * 4) as u64,
             });
-            self.prefill_chunk(chunk_ids, pos0 + start, row, splice)
+            // The chunk the cut falls in takes it, relative to its start.
+            let here = cut
+                .as_mut()
+                .filter(|(k, _)| (start..start + t).contains(k))
+                .map(|(k, st)| (*k - start, &mut **st));
+            self.prefill_chunk(chunk_ids, pos0 + start, row, splice, here)
                 .with_context(|| format!("prompt chunk at cell {}", pos0 + start))?;
             if let Some(s) = splice {
                 image_row += chunk_ids.iter().filter(|&&t| t == s.token_id).count();
@@ -679,6 +749,12 @@ impl NativeDecoder {
             self.experts.lend(bytes - free)?;
         }
         Ok(())
+    }
+
+    /// Lends `bytes` more of the expert cache, past what is free; returns
+    /// what it lent (0 once there is nothing left).
+    pub fn borrow_more(&self, bytes: u64) -> Result<u64> {
+        Ok(self.experts.lend(bytes)?)
     }
 
     /// Moves the embedding into mapped host memory (#433), returning the
@@ -703,7 +779,7 @@ impl NativeDecoder {
 
     /// The card's free memory once the device pool has returned what it
     /// keeps unused.
-    fn free_bytes(&self) -> Result<u64> {
+    pub fn free_bytes(&self) -> Result<u64> {
         trim_default_pool(&self.device)?;
         let (free, _) = candle_core::cuda_backend::cudarc::driver::result::mem_get_info()
             .map_err(|e| anyhow::anyhow!("mem_get_info: {e}"))?;
@@ -727,7 +803,15 @@ impl NativeDecoder {
         };
         let buffers = per_token * cap as u64 + MARGIN;
         let started = std::time::Instant::now();
+        let (high, now) =
+            crate::harness::arch::qwen4_exp::native_experts::pool_high_water(&self.device)?;
         let mut free = self.free_bytes()?;
+        tracing::debug!(
+            high_mb = high >> 20,
+            now_mb = now >> 20,
+            free_mb = free >> 20,
+            "device pool since the refill"
+        );
         let ring_slots = self.ring_slots(cap, buffers.saturating_sub(free) / slot.max(1));
         let ring = ring_slots as u64 * slot;
         let need = ring + buffers;
@@ -833,6 +917,7 @@ impl NativeDecoder {
         pos0: usize,
         ngram_rows: u64,
         images: Option<ImageRows>,
+        mut cut: Option<(usize, &mut CutState)>,
     ) -> Result<()> {
         let stream = self.stream();
         let (s, a, m) = (self.s, self.a, self.m);
@@ -903,14 +988,19 @@ impl NativeDecoder {
             for i in 0..n_layers {
                 if i == self.ple_layer {
                     let region = p.moe.idle_region();
+                    let at = cut.as_mut().map(|(k, st)| (*k, &mut st.ple));
                     self.ple
-                        .forward_rows(&self.device, ngram_rows, r, t, region, stream)
+                        .forward_rows(&self.device, ngram_rows, r, t, region, stream, at)
                         .with_context(|| format!("PLE (layer {i})"))?;
                 }
                 let layer = &mut self.layers[i];
                 match &mut layer.mixer {
                     Mixer::Linear(w, state) => {
-                        p.gdn.forward(&self.device, &mut p.hc, w, state, &s, r, t)
+                        let at = cut
+                            .as_mut()
+                            .and_then(|(k, st)| Some((*k, st.linear[i].as_mut()?)));
+                        p.gdn
+                            .forward(&self.device, &mut p.hc, w, state, &s, r, t, at)
                     }
                     Mixer::Full(w, cache) => {
                         p.qsa
@@ -1019,6 +1109,33 @@ impl NativeDecoder {
     /// next step shifts out, zero) and the recurrent state
     /// `(1, v_heads, 128, 128)` f32, both in the checkpoint's head order.
     pub fn export_linear(&self, i: usize, dtype: candle_core::DType) -> Result<(Tensor, Tensor)> {
+        let Mixer::Linear(_, state) = &self.layers[i].mixer else {
+            bail!("layer {i} is not linear attention");
+        };
+        self.export_gdn(state, dtype)
+    }
+
+    /// [`Self::export_linear`] of the state kept at the last cut.
+    pub fn export_cut_linear(
+        &self,
+        i: usize,
+        dtype: candle_core::DType,
+    ) -> Result<(Tensor, Tensor)> {
+        let state = self
+            .cut
+            .as_ref()
+            .and_then(|c| c.linear.get(i)?.as_ref())
+            .with_context(|| format!("no state kept at a cut for layer {i}"))?;
+        self.export_gdn(state, dtype)
+    }
+
+    /// PLE's conv context kept at the last cut, in candle's form.
+    pub fn export_cut_ple(&self, dtype: candle_core::DType) -> Result<Tensor> {
+        let cut = self.cut.as_ref().context("no state kept at a cut")?;
+        self.ple.export_from(&self.device, &cut.ple, dtype)
+    }
+
+    fn export_gdn(&self, state: &GdnState, dtype: candle_core::DType) -> Result<(Tensor, Tensor)> {
         let s = self.s;
         let (hk, hv) = (s.k_heads, s.v_heads);
         let r = hv / hk;
@@ -1030,9 +1147,6 @@ impl NativeDecoder {
             channel_at.extend((0..128u32).map(|d| qk as u32 + p * 128 + d));
         }
         let device = candle_core::Device::Cuda(self.device.clone());
-        let Mixer::Linear(_, state) = &self.layers[i].mixer else {
-            bail!("layer {i} is not linear attention");
-        };
         let channels = s.channels_total();
         let hist = tensor_of(&self.device, &state.conv, (channels, 3))?;
         let conv = Tensor::cat(
@@ -1123,6 +1237,7 @@ impl NativeDecoder {
 
     /// Clears every sequence state, in place, for a new request.
     pub fn reset(&mut self) -> Result<()> {
+        self.cut = None;
         // A new sequence has no image: a delta an earlier sequence's
         // image left must not reach this one's positions (the prefill
         // refuses a nonzero delta; decode would shift every position).

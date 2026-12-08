@@ -668,6 +668,58 @@ impl DeviceWorkerHandle {
         }
     }
 
+    /// [`Job::ForwardLogitsCut`]: a prompt from `offset` in one pass,
+    /// keeping its cut at `cut` cells; `None` when the model cannot.
+    pub async fn forward_logits_cut(
+        &self,
+        handle: ArchHandle,
+        tokens: Vec<u32>,
+        offset: usize,
+        cut: usize,
+    ) -> Result<Option<Vec<f32>>, WorkerError> {
+        self.ask(|reply| Job::ForwardLogitsCut {
+            handle,
+            tokens,
+            offset,
+            cut,
+            reply,
+        })
+        .await
+    }
+
+    /// [`Job::SnapshotCut`]: the snapshot of the kept cut, stored.
+    pub async fn snapshot_cut(
+        &self,
+        handle: ArchHandle,
+    ) -> Result<Option<(jobs::KvSnapshotId, u64)>, WorkerError> {
+        self.ask(|reply| Job::SnapshotCut { handle, reply }).await
+    }
+
+    /// Sends the job `make` builds around a reply channel and waits for
+    /// the reply.
+    async fn ask<T>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<anyhow::Result<T>>) -> Job,
+    ) -> Result<T, WorkerError> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(WorkerError::Poisoned {
+                device_index: self.device_index,
+            });
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(make(reply_tx))
+            .map_err(|_| WorkerError::Gone {
+                device_index: self.device_index,
+            })?;
+        match reply_rx.await {
+            Ok(result) => result.map_err(WorkerError::from),
+            Err(_) => Err(WorkerError::Gone {
+                device_index: self.device_index,
+            }),
+        }
+    }
+
     /// Assemble stored per-sequence snapshots into one batched cache
     /// state and install it as the model's live state (#98). Returns
     /// the padded uniform KV length the batch was assembled to. The

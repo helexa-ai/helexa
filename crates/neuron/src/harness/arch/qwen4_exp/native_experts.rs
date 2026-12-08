@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, ensure};
 use candle_core::cuda_backend::cudarc::driver::{
-    CudaEvent, CudaSlice, CudaStream, DevicePtr, result,
+    CudaEvent, CudaSlice, CudaStream, DevicePtr, result, sys,
 };
 use candle_core::{CudaDevice, CudaStorage, DType, Device, Storage, Tensor};
 use memmap2::{Advice, Mmap};
@@ -160,11 +160,47 @@ pub enum CacheSize {
     Free,
 }
 
-/// MiB left free when the cache fills the card: what a request takes
-/// before its prompt borrows from the cache (the n-gram rows of a long
-/// prompt, prefix-cache snapshots, decode's workspaces and graphs), and
-/// what a short prompt runs in without borrowing.
-pub const IDLE_RESERVE_MB: u64 = 2048;
+/// MiB left free when the cache fills the card. Everything a request
+/// needs past it borrows from the cache: a prompt's buffers, an image's
+/// vision tower, a prefix snapshot. What a first request takes from the
+/// driver outside the device pool (~0.7 GB on a 5090) is taken by a
+/// warm-up before the cache fills, and decode allocates nothing once its
+/// step is captured, so this covers only small allocations: on a 5090,
+/// 256 MiB served the prompt suite with 210 MiB still free at each
+/// prompt start.
+pub const IDLE_RESERVE_MB: u64 = 512;
+
+/// The device pool's peak use since the last call, and its use now, in
+/// bytes; the peak is reset.
+pub fn pool_high_water(device: &CudaDevice) -> candle_core::Result<(u64, u64)> {
+    let dev = device.cuda_stream().context().cu_device();
+    // SAFETY: reads and resets two u64 attributes of this device's pool.
+    unsafe {
+        let pool = result::device::get_default_mem_pool(dev).map_err(candle_err)?;
+        let mut high = 0u64;
+        let mut now = 0u64;
+        result::mem_pool::get_attribute(
+            pool,
+            sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_HIGH,
+            (&mut high as *mut u64).cast(),
+        )
+        .map_err(candle_err)?;
+        result::mem_pool::get_attribute(
+            pool,
+            sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT,
+            (&mut now as *mut u64).cast(),
+        )
+        .map_err(candle_err)?;
+        let mut zero = 0u64;
+        result::mem_pool::set_attribute(
+            pool,
+            sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_HIGH,
+            (&mut zero as *mut u64).cast(),
+        )
+        .map_err(candle_err)?;
+        Ok((high, now))
+    }
+}
 
 /// The device's memory pool keeps what its allocations free until it is
 /// trimmed. Before the cache takes memory from the driver, the pool's
@@ -1023,6 +1059,12 @@ impl GgufExpertSource {
         }
         // A refill still running keeps the table image in use.
         cache.settle()?;
+        let (high, now) = pool_high_water(&self.device)?;
+        tracing::debug!(
+            high_mb = high >> 20,
+            now_mb = now >> 20,
+            "device pool during the prompt"
+        );
         let started = std::time::Instant::now();
         trim_default_pool(&self.device)?;
         let synced_ms = started.elapsed().as_millis() as u64;
