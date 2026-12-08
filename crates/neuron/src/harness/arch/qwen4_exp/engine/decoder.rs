@@ -246,6 +246,7 @@ impl NativeDecoder {
                 moe: MoeWeights::load(gguf, i, &s, &m)?,
             });
         }
+        gguf.log_uploads();
         let (embed, head) = match shared {
             // Candle's own BF16 embedding and LM head, read in place: the
             // checkpoint's values, and no second copy on the card.
@@ -780,6 +781,17 @@ impl NativeDecoder {
         let bytes = self.embed.bytes()? as u64;
         self.embed = self.embed.to_mapped_host(&self.device)?;
         Ok(bytes)
+    }
+
+    /// Sizes the routed experts' decode buffers for this engine's one
+    /// row a step, once it is the only path (#433). Before the first step
+    /// is captured.
+    pub fn limit_routed_rows(&self) -> Result<()> {
+        ensure!(
+            self.graph.is_none(),
+            "the routed buffers are sized before a step is captured"
+        );
+        Ok(self.experts.limit_routed_rows(1)?)
     }
 
     /// Refills what [`Self::borrow`] took, when no prompt followed it.

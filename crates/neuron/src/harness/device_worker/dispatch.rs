@@ -1481,6 +1481,8 @@ fn load_dense_inner(
                     tracing::info!(budget_mb = mb, "VRAM expert tier enabled (#318)");
                     crate::harness::arch::qwen3_5::moe::DeviceExpertTier::new(mb << 20)
                 });
+            #[cfg(feature = "strata-kernels")]
+            let mut ledger = VramLedger::start(device, "before the model");
             #[allow(unused_mut)]
             let mut model = crate::harness::arch::qwen4_exp::model::Qwen4ExpForCausalLM::load(
                 &cfg,
@@ -1507,18 +1509,30 @@ fn load_dense_inner(
                 },
             )
             .context("build qwen4_exp model")?;
+            #[cfg(feature = "strata-kernels")]
+            ledger.mark("candle's model");
             if let Some(vision) = qwen4_exp_vision(&cfg_text, safetensors_paths, dtype, device)? {
                 model.attach_vision(vision);
             }
             #[cfg(feature = "strata-kernels")]
             {
+                ledger.mark("the vision tower");
                 let source = native_experts.clone();
-                attach_native_decoder(&mut model, &cfg, device, native_experts, dense_source)?;
+                attach_native_decoder(
+                    &mut model,
+                    &cfg,
+                    device,
+                    native_experts,
+                    dense_source,
+                    &mut ledger,
+                )?;
                 // Last, so a cache sized from free memory sees what the
                 // rest of the model left, a first request included (#433).
                 if let Some(source) = source {
                     model.warm_native().context("warm the native engine")?;
+                    ledger.mark("the warm-up request");
                     source.fill().context("fill the expert cache")?;
+                    ledger.mark("the expert cache");
                 }
             }
             #[cfg(not(feature = "strata-kernels"))]
@@ -1660,6 +1674,7 @@ fn attach_native_decoder(
         std::sync::Arc<crate::harness::arch::qwen4_exp::native_experts::GgufExpertSource>,
     >,
     dense: DenseSource,
+    ledger: &mut VramLedger,
 ) -> anyhow::Result<()> {
     use crate::harness::arch::qwen4_exp::engine::{decoder::NativeDecoder, weights::Gguf};
     let enabled = std::env::var("NEURON_NATIVE_DECODE").is_ok_and(|v| v == "1");
@@ -1676,13 +1691,18 @@ fn attach_native_decoder(
         .unwrap_or(24576);
     let started = std::time::Instant::now();
     let mut gguf = Gguf::open(std::path::Path::new(&path), device.as_cuda_device()?)?;
-    if let Some(dense) = dense {
-        gguf = gguf.sharing(dense);
+    if let Some(dense) = &dense {
+        gguf = gguf.sharing(dense.clone());
     }
     let shared = model.engine_shared_weights();
     let decoder = NativeDecoder::load(&gguf, &cfg.text_config, experts, max_len, shared)
         .context("load the native decode engine")?;
     model.attach_native_decoder(decoder);
+    // The engine holds what it shares; the rest goes with candle's layers.
+    if let Some(dense) = &dense {
+        dense.forget_uploads();
+    }
+    ledger.mark("the native engine");
     tracing::info!(
         max_len,
         elapsed_ms = started.elapsed().as_millis() as u64,
@@ -1698,8 +1718,50 @@ fn attach_native_decoder(
             max_len,
             "candle's decoder layers released: the native engine is the only path (#430)"
         );
+        ledger.mark("releasing candle's layers");
     }
     Ok(())
+}
+
+/// What each stage of a load took of the card, logged as it goes: the
+/// accounting an expert cache sized from free memory is left with.
+#[cfg(feature = "strata-kernels")]
+struct VramLedger<'a> {
+    device: &'a candle_core::Device,
+    free: u64,
+}
+
+#[cfg(feature = "strata-kernels")]
+impl<'a> VramLedger<'a> {
+    fn start(device: &'a candle_core::Device, what: &str) -> Self {
+        let free = Self::free(device);
+        tracing::info!(stage = what, free_mb = free >> 20, "VRAM ledger");
+        Self { device, free }
+    }
+
+    /// Logs what the card's free memory moved by since the last mark.
+    fn mark(&mut self, after: &str) {
+        let free = Self::free(self.device);
+        tracing::info!(
+            after,
+            took_mb = (self.free as i64 - free as i64) >> 20,
+            free_mb = free >> 20,
+            "VRAM ledger"
+        );
+        self.free = free;
+    }
+
+    /// Free memory once pending work has finished and the default pool
+    /// has handed back what it keeps unused; 0 when it cannot be read.
+    fn free(device: &candle_core::Device) -> u64 {
+        let Ok(cuda) = device.as_cuda_device() else {
+            return 0;
+        };
+        let _ = crate::harness::arch::qwen4_exp::native_experts::trim_default_pool(cuda);
+        candle_core::cuda::cudarc::driver::result::mem_get_info()
+            .map(|(f, _)| f as u64)
+            .unwrap_or(0)
+    }
 }
 
 #[cfg(not(feature = "strata-kernels"))]
