@@ -13,15 +13,18 @@
 use std::ffi::c_void;
 use std::fs::File;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, ensure};
-use candle_core::cuda_backend::cudarc::driver::result::mem_pool;
-use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr, sys};
+use candle_core::cuda_backend::cudarc::driver::{
+    CudaEvent, CudaSlice, CudaStream, DevicePtr, result,
+};
 use candle_core::{CudaDevice, CudaStorage, DType, Device, Storage, Tensor};
 use memmap2::{Advice, Mmap};
 use rayon::prelude::*;
 
+use super::expert_cache::{Arena, SegmentMemory, SlotRef, round_robin, size_classes};
 use super::gguf_index::{GgufIndex, GgufTensor, read_expert_profile};
 use crate::cuda::strata as ffi;
 use crate::harness::arch::qwen3_5::expert_tier::ExpertTier;
@@ -64,9 +67,11 @@ impl Drop for PinnedBuffer {
     }
 }
 
-/// An expert's blob held in VRAM.
+/// An expert's blob held in VRAM, in a slot of the cache's arena.
 pub struct ExpertSlot {
-    blob: CudaSlice<u8>,
+    address: u64,
+    arena: Arc<Mutex<Arena<DeviceMemory>>>,
+    slot: SlotRef,
     /// Where the device table points for this expert while the slot
     /// lives; on drop it is pointed back at the host copy (#425).
     repoint: Option<Repoint>,
@@ -84,15 +89,169 @@ impl Drop for ExpertSlot {
     fn drop(&mut self) {
         if let Some(r) = &self.repoint {
             let stream = r.device.cuda_stream().cu_stream() as *mut c_void;
-            // SAFETY: the entry is a live table slot. Queued before the
-            // blob's stream-ordered free (fields drop after this body),
-            // so no later kernel reads the freed slot.
+            // SAFETY: the entry is a live table slot. Queued on the stream
+            // every later copy into the slot is queued on, so no kernel
+            // after it reads the slot through the table.
             let status =
                 unsafe { ffi::neuron_strata_table_set(r.entry as *mut u64, r.host, stream) };
             if status != 0 {
                 tracing::error!(status, "could not repoint an evicted expert");
             }
         }
+        if let Ok(mut arena) = self.arena.lock() {
+            arena.give_back(self.slot.segment, self.slot.index);
+        }
+    }
+}
+
+/// Bytes of expert cache each device holds, all of which a prompt may
+/// borrow (#433). Indexed by CUDA ordinal.
+static LENDABLE: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+/// MiB of `ordinal`'s memory the expert cache holds and would give up
+/// for a prompt: free memory, as far as what a request may use goes.
+pub fn lendable_mb(ordinal: usize) -> u64 {
+    LENDABLE
+        .get(ordinal)
+        .map_or(0, |b| b.load(Ordering::Acquire) >> 20)
+}
+
+/// Segments straight from the driver: a segment given back is free for
+/// any allocation at once, where one returned to a pool would stay the
+/// pool's until it is trimmed.
+pub struct DeviceMemory {
+    ordinal: usize,
+}
+
+impl SegmentMemory for DeviceMemory {
+    fn alloc(&self, bytes: usize) -> Result<u64> {
+        // SAFETY: a plain allocation in the context bound to this thread
+        // (the device worker's).
+        let address = unsafe { result::malloc_sync(bytes) }
+            .map_err(|e| anyhow::anyhow!("expert cache segment of {bytes} bytes: {e}"))?;
+        if let Some(b) = LENDABLE.get(self.ordinal) {
+            b.fetch_add(bytes as u64, Ordering::AcqRel);
+        }
+        Ok(address)
+    }
+
+    fn free(&self, address: u64, bytes: usize) {
+        // SAFETY: from `malloc_sync` above, freed once, and the arena
+        // frees a segment only once nothing reads it.
+        if let Err(e) = unsafe { result::free_sync(address) } {
+            tracing::error!(error = %e, "could not free an expert cache segment");
+        }
+        if let Some(b) = LENDABLE.get(self.ordinal) {
+            b.fetch_sub(bytes as u64, Ordering::AcqRel);
+        }
+    }
+}
+
+/// How large the expert cache is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheSize {
+    /// None at all: every expert streams.
+    Off,
+    /// A fixed number of MiB (`NEURON_EXPERT_CACHE_MB`).
+    Fixed(u64),
+    /// Whatever the card has left once the model is loaded, less a
+    /// reserve, and lent to each prompt as it needs (#433). Only for the
+    /// native engine as the only path, whose prompt path borrows.
+    Free,
+}
+
+/// MiB left free when the cache fills the card: what a request takes
+/// before its prompt borrows from the cache (the n-gram rows of a long
+/// prompt, prefix-cache snapshots, decode's workspaces and graphs), and
+/// what a short prompt runs in without borrowing.
+pub const IDLE_RESERVE_MB: u64 = 2048;
+
+/// The device's memory pool keeps what its allocations free until it is
+/// trimmed. Before the cache takes memory from the driver, the pool's
+/// unused memory goes back to it.
+pub fn trim_default_pool(device: &CudaDevice) -> candle_core::Result<()> {
+    let stream = device.cuda_stream();
+    stream.synchronize().map_err(candle_err)?;
+    let dev = stream.context().cu_device();
+    // SAFETY: queries and trims this device's default pool; the stream has
+    // finished, so no free is still pending.
+    unsafe {
+        let pool = result::device::get_default_mem_pool(dev).map_err(candle_err)?;
+        result::mem_pool::trim_to(pool, 0).map_err(candle_err)?;
+    }
+    Ok(())
+}
+
+/// The expert cache: one LRU per blob size class over an arena of
+/// segments (#433), so a class's evictions always free a slot its next
+/// admission fits, and the arena can give whole segments back.
+struct Cache {
+    /// Each layer's size class.
+    class_of: Vec<usize>,
+    /// One per class; each one's budget is its segments' slots.
+    tiers: Vec<Arc<ExpertTier<ExpertSlot>>>,
+    arena: Arc<Mutex<Arena<DeviceMemory>>>,
+    size: CacheSize,
+    /// Fill order: the routing profile, hottest first, or every layer in
+    /// turn without one.
+    ranked: Vec<(u16, u16)>,
+    /// Experts given up to a prompt, in the order they went.
+    lent: Mutex<Vec<(u32, u32)>>,
+    /// The copies refilling what was lent, queued on their own stream so
+    /// decode does not wait for them.
+    refill_stream: Arc<CudaStream>,
+    refill: Mutex<Option<CudaEvent>>,
+    /// The routing table as a refill writes it, in one copy rather than
+    /// a write per expert. Pinned, so the copy is queued without waiting.
+    table_image: Mutex<Option<PinnedBuffer>>,
+}
+
+impl Cache {
+    fn tier(&self, layer: usize) -> &Arc<ExpertTier<ExpertSlot>> {
+        &self.tiers[self.class_of[layer]]
+    }
+
+    fn slot_bytes(&self, layer: usize) -> u64 {
+        self.arena
+            .lock()
+            .expect("expert cache arena lock")
+            .slot_bytes(self.class_of[layer]) as u64
+    }
+
+    fn held(&self, layer: usize) -> Vec<u32> {
+        self.tier(layer).held(layer as u32)
+    }
+
+    /// Whether a refill is still copying: its experts' slots must not be
+    /// read through `peek` or reused.
+    fn refilling(&self) -> bool {
+        let mut refill = self.refill.lock().expect("expert cache refill lock");
+        if refill.as_ref().is_some_and(CudaEvent::is_complete) {
+            *refill = None;
+        }
+        refill.is_some()
+    }
+
+    /// Waits for a refill to finish.
+    fn settle(&self) -> candle_core::Result<()> {
+        if let Some(event) = self.refill.lock().map_err(candle_err)?.take() {
+            event.synchronize().map_err(candle_err)?;
+        }
+        Ok(())
+    }
+}
+
+/// Why an expert was not admitted.
+enum AdmitError {
+    /// No free slot of its class: a slot evicted to make room is still
+    /// held by someone. The expert stays a miss.
+    NoSlot,
+    Cuda(candle_core::Error),
+}
+
+impl From<candle_core::Error> for AdmitError {
+    fn from(e: candle_core::Error) -> Self {
+        Self::Cuda(e)
     }
 }
 
@@ -231,67 +390,6 @@ struct Decayed {
     policy: super::tier_policy::DecayedPolicy,
     usage: Vec<f32>,
     steps: usize,
-}
-
-/// A CUDA memory pool for the tier's experts alone.
-///
-/// Thousands of long-lived expert blobs allocated from the default pool
-/// sit among the forward pass's transient tensors and pin the blocks
-/// they share, so the pool cannot hand those blocks back: measured on
-/// one 5090, 29 GB reserved against a 21 GB peak of live data. With
-/// their own pool the experts only ever share blocks with each other,
-/// and the default pool's trims return the transients' memory.
-struct TierPool(sys::CUmemoryPool);
-
-// SAFETY: a pool handle may be used from any thread of its context, and
-// the source is only used from its device worker.
-unsafe impl Send for TierPool {}
-// SAFETY: as above; allocation from a pool is thread-safe in the driver.
-unsafe impl Sync for TierPool {}
-
-impl TierPool {
-    fn new(ordinal: usize) -> candle_core::Result<Self> {
-        // SAFETY: an all-zero props struct is valid; the fields that
-        // matter are set below, and zero handle types means none.
-        let mut props: sys::CUmemPoolProps = unsafe { std::mem::zeroed() };
-        props.allocType = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
-        props.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
-        props.location.id = ordinal as i32;
-        // SAFETY: `props` describes this device.
-        let pool = unsafe { mem_pool::create(&props) }.map_err(candle_err)?;
-        // Keep what eviction frees: the next admission reuses it.
-        let mut keep = u64::MAX;
-        // SAFETY: the release threshold is a cuuint64_t.
-        unsafe {
-            mem_pool::set_attribute(
-                pool,
-                sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
-                (&raw mut keep).cast(),
-            )
-        }
-        .map_err(candle_err)?;
-        Ok(Self(pool))
-    }
-
-    fn alloc(&self, device: &CudaDevice, bytes: usize) -> candle_core::Result<CudaSlice<u8>> {
-        let stream = device.cuda_stream();
-        let mut ptr: sys::CUdeviceptr = 0;
-        // SAFETY: the pool and stream belong to this device's context.
-        unsafe { sys::cuMemAllocFromPoolAsync(&mut ptr, bytes, self.0, stream.cu_stream()) }
-            .result()
-            .map_err(candle_err)?;
-        // SAFETY: `ptr` is a fresh allocation of `bytes` bytes. Its drop
-        // frees it stream-ordered, which returns it to this pool.
-        Ok(unsafe { stream.upgrade_device_ptr(ptr, bytes) })
-    }
-}
-
-impl Drop for TierPool {
-    fn drop(&mut self) {
-        // SAFETY: created by `new`; the driver defers the destruction
-        // until every allocation from it has been freed.
-        let _ = unsafe { mem_pool::destroy(self.0) };
-    }
 }
 
 /// The primary table's mark for an expert the peer computes: never a
@@ -484,15 +582,14 @@ pub struct GgufExpertSource {
     n_ff: usize,
     maps: Vec<Mmap>,
     layers: Vec<Layer>,
-    tier: Option<Arc<ExpertTier<ExpertSlot>>>,
+    cache: Option<Cache>,
     workspace: Mutex<Workspace>,
-    /// Declared after `tier`, so its slots repoint the table before the
+    /// Declared after `cache`, so its slots repoint the table before the
     /// table goes.
     routing: Option<DeviceRouting>,
-    /// Declared after `tier`, so the experts are freed first.
-    tier_pool: TierPool,
-    /// A second card's experts, when configured.
-    peer: Option<Peer>,
+    /// A second card's experts, when configured; opened once the primary
+    /// cache is filled, so it holds the next hottest.
+    peer: OnceLock<Peer>,
 }
 
 fn role(
@@ -526,7 +623,7 @@ impl GgufExpertSource {
         experts: usize,
         n_embd: usize,
         n_ff: usize,
-        tier_budget_mb: Option<u64>,
+        size: CacheSize,
     ) -> Result<Self> {
         let device = device.as_cuda_device()?.clone();
         let index = GgufIndex::open(first)?;
@@ -592,15 +689,42 @@ impl GgufExpertSource {
                 blob_bytes,
             });
         }
-        let tier = tier_budget_mb.map(|mb| ExpertTier::new(mb << 20));
-        let tier_pool = TierPool::new(device.cuda_stream().context().ordinal())?;
         let profile = std::env::var_os("NEURON_EXPERT_PROFILE")
             .map(|path| read_expert_profile(Path::new(&path), layers, experts))
             .transpose()?;
+        ensure!(
+            size != CacheSize::Free || device_routing_enabled(),
+            "an expert cache sized from free memory needs device routing"
+        );
+        let cache = if size == CacheSize::Off {
+            None
+        } else {
+            let blob_bytes: Vec<usize> = parsed.iter().map(|l| l.blob_bytes).collect();
+            let (class_of, class_bytes) = size_classes(&blob_bytes);
+            let ordinal = device.cuda_stream().context().ordinal();
+            Some(Cache {
+                class_of,
+                tiers: class_bytes.iter().map(|_| ExpertTier::new(0)).collect(),
+                arena: Arc::new(Mutex::new(Arena::new(
+                    DeviceMemory { ordinal },
+                    &class_bytes,
+                ))),
+                size,
+                ranked: profile.unwrap_or_else(|| round_robin(layers, experts)),
+                lent: Mutex::new(Vec::new()),
+                refill_stream: device
+                    .cuda_stream()
+                    .context()
+                    .new_stream()
+                    .map_err(candle_err)?,
+                refill: Mutex::new(None),
+                table_image: Mutex::new(None),
+            })
+        };
         tracing::info!(
             shards = maps.len(),
             layers,
-            tier_budget_mb,
+            cache = ?size,
             "native expert kernels enabled, reading experts from GGUF"
         );
         let mut source = Self {
@@ -609,27 +733,51 @@ impl GgufExpertSource {
             n_ff,
             maps,
             layers: parsed,
-            tier,
+            cache,
             workspace: Mutex::new(Workspace::default()),
             routing: None,
-            tier_pool,
-            peer: None,
+            peer: OnceLock::new(),
         };
         if device_routing_enabled() {
             source.routing = Some(source.build_routing(experts)?);
         }
-        if let Some(ranked) = &profile {
+        Ok(source)
+    }
+
+    /// Sizes and fills the expert cache, hottest experts first, then
+    /// opens the peer card's tier with the next hottest. Called once the
+    /// model is loaded, so a cache sized from free memory sees what the
+    /// rest of the model left.
+    pub fn fill(&self) -> Result<()> {
+        if let Some(cache) = &self.cache {
             let started = std::time::Instant::now();
-            let filled = source.warm_tier(ranked)?;
+            let budget = match cache.size {
+                CacheSize::Off => 0,
+                CacheSize::Fixed(mb) => mb << 20,
+                CacheSize::Free => {
+                    trim_default_pool(&self.device)?;
+                    let (free, _) = result::mem_get_info().map_err(candle_err)?;
+                    (free as u64).saturating_sub(IDLE_RESERVE_MB << 20)
+                }
+            };
+            let main = self.device.cuda_stream();
+            let filled = self.fill_items(cache, &cache.ranked, budget as usize, &main, true)?;
+            main.synchronize().map_err(candle_err)?;
+            let held = cache.arena.lock().map_err(candle_err)?.bytes();
             tracing::info!(
                 filled,
+                gib = format!("{:.2}", held as f64 / (1u64 << 30) as f64),
+                size = ?cache.size,
+                reserve_mb = IDLE_RESERVE_MB,
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                "VRAM expert tier filled from profile"
+                "VRAM expert cache filled"
             );
         }
         if let Some(device) = peer_device() {
-            if source.routing.is_some() {
-                source.peer = Some(source.open_peer(device, profile.as_deref().unwrap_or(&[]))?);
+            if self.routing.is_some() {
+                let ranked = self.cache.as_ref().map_or(&[][..], |c| &c.ranked[..]);
+                let peer = self.open_peer(device, ranked)?;
+                let _ = self.peer.set(peer);
             } else {
                 tracing::warn!(
                     device,
@@ -637,7 +785,273 @@ impl GgufExpertSource {
                 );
             }
         }
-        Ok(source)
+        Ok(())
+    }
+
+    /// Admits `items` in order, as far as `budget` bytes of segments go,
+    /// growing the arena as needed. Each expert's copy is queued on
+    /// `stream`, and with `write_table` its table write too (without, the
+    /// caller writes the table). Returns how many were admitted.
+    fn fill_items(
+        &self,
+        cache: &Cache,
+        items: &[(u16, u16)],
+        budget: usize,
+        stream: &CudaStream,
+        write_table: bool,
+    ) -> candle_core::Result<usize> {
+        let mut filled = 0;
+        let mut staged: Vec<Vec<Upload>> = vec![Vec::new(); self.layers.len()];
+        for &(l, e) in items {
+            let (l, e) = (l as usize, e as usize);
+            if self.peer_holds(l, e) || cache.tier(l).contains(l as u32, e as u32) {
+                continue;
+            }
+            let class = cache.class_of[l];
+            let slot = {
+                let mut arena = cache.arena.lock().map_err(candle_err)?;
+                loop {
+                    if let Some(slot) = arena.take(class, (l as u32, e as u32)) {
+                        break Some(slot);
+                    }
+                    let room = budget.saturating_sub(arena.bytes());
+                    match arena.grow(class, room) {
+                        Ok(0) => break None,
+                        Ok(slots) => {
+                            let tier = &cache.tiers[class];
+                            let add = (slots * arena.slot_bytes(class)) as u64;
+                            tier.set_capacity(tier.capacity_bytes() + add);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "the expert cache stops short of its budget"
+                            );
+                            break None;
+                        }
+                    }
+                }
+            };
+            let Some(slot) = slot else {
+                continue;
+            };
+            let expert = self.slot_for(cache, l, e, slot, stream, write_table)?;
+            if self.routing.is_none() {
+                staged[l].push(Upload {
+                    expert: e,
+                    address: slot.address,
+                    in_arena: false,
+                });
+            }
+            let bytes = cache.slot_bytes(l);
+            cache.tier(l).get_or_load(l as u32, e as u32, bytes, || {
+                Ok::<_, candle_core::Error>(expert)
+            })?;
+            filled += 1;
+        }
+        if self.routing.is_none() {
+            let mut workspace = self.workspace.lock().map_err(candle_err)?;
+            for (l, pending) in staged.iter().enumerate() {
+                self.stage_blobs(&mut workspace.staging, &self.layers[l], pending)?;
+                self.device
+                    .cuda_stream()
+                    .synchronize()
+                    .map_err(candle_err)?;
+            }
+        }
+        Ok(filled)
+    }
+
+    /// Makes `slot` expert `e` of `layer`: with device routing, its copy
+    /// from the pinned store is queued on `stream`, and with
+    /// `write_table` its table write after it (without routing, the
+    /// caller stages the blob).
+    fn slot_for(
+        &self,
+        cache: &Cache,
+        layer: usize,
+        e: usize,
+        slot: SlotRef,
+        stream: &CudaStream,
+        write_table: bool,
+    ) -> candle_core::Result<ExpertSlot> {
+        let raw = stream.cu_stream() as *mut c_void;
+        // Owned from here, so an error below returns the slot.
+        let mut expert = ExpertSlot {
+            address: slot.address,
+            arena: cache.arena.clone(),
+            slot,
+            repoint: None,
+        };
+        if let Some(routing) = &self.routing {
+            let blob = self.layers[layer].blob_bytes;
+            // SAFETY: the source is the expert's pinned copy, the
+            // destination a slot of at least its size.
+            let status = unsafe {
+                ffi::neuron_strata_copy_to_device(
+                    slot.address as *mut c_void,
+                    routing.store.layers[layer].0.add(e * blob).cast(),
+                    blob,
+                    raw,
+                )
+            };
+            if status != 0 {
+                candle_core::bail!("expert copy failed with CUDA status {status}");
+            }
+        }
+        expert.repoint = if write_table {
+            self.point_table_at(layer, e, slot.address, raw)?
+        } else {
+            self.repoint_for(layer, e)
+        };
+        Ok(expert)
+    }
+
+    /// The table write [`Self::point_table_at`] would undo, without
+    /// making one.
+    fn repoint_for(&self, layer: usize, expert: usize) -> Option<Repoint> {
+        let routing = self.routing.as_ref()?;
+        let experts = routing.table.len() / self.layers.len();
+        Some(Repoint {
+            entry: device_address(&routing.table) + ((layer * experts + expert) * 8) as u64,
+            host: routing.store.layers[layer].1 + (expert * self.layers[layer].blob_bytes) as u64,
+            device: self.device.clone(),
+        })
+    }
+
+    /// Writes the whole routing table on `stream` from what the cache
+    /// and the peer hold: a slot's address, the peer's sentinel, or the
+    /// host copy. Only while nothing else writes the table: a refill,
+    /// with admissions paused and the prompt path settled.
+    fn write_table(&self, cache: &Cache, stream: &CudaStream) -> candle_core::Result<()> {
+        let Some(routing) = &self.routing else {
+            return Ok(());
+        };
+        let experts = routing.experts;
+        let entries = self.layers.len() * experts;
+        let mut image = cache.table_image.lock().map_err(candle_err)?;
+        if image.is_none() {
+            *image = Some(PinnedBuffer::new(entries * 8)?);
+        }
+        let buffer = image.as_ref().expect("allocated above");
+        // SAFETY: the buffer holds `entries` u64, and the last copy from
+        // it has finished: a refill starts only once the previous one has.
+        let table = unsafe { std::slice::from_raw_parts_mut(buffer.ptr.cast::<u64>(), entries) };
+        for (l, layer) in self.layers.iter().enumerate() {
+            let host = routing.store.layers[l].1;
+            for e in 0..experts {
+                table[l * experts + e] = if self.peer_holds(l, e) {
+                    PEER_SENTINEL
+                } else {
+                    host + (e * layer.blob_bytes) as u64
+                };
+            }
+            for (e, slot) in cache.tier(l).entries(l as u32) {
+                table[l * experts + e as usize] = slot.address;
+            }
+        }
+        // SAFETY: the destination is the live table, `entries` long; the
+        // source stays allocated and unwritten until the copy is done.
+        let status = unsafe {
+            ffi::neuron_strata_copy_to_device(
+                device_address(&routing.table) as *mut c_void,
+                buffer.ptr.cast_const().cast(),
+                entries * 8,
+                stream.cu_stream() as *mut c_void,
+            )
+        };
+        if status != 0 {
+            candle_core::bail!("routing table write failed with CUDA status {status}");
+        }
+        Ok(())
+    }
+
+    /// Gives the prompt path at least `bytes` of the cache's memory, the
+    /// newest segments first (the coldest experts: the fill takes the
+    /// hottest first and puts them in the oldest). Returns the bytes
+    /// given, which may be less when the cache runs out. What is lent is
+    /// refilled by [`Self::restore`].
+    pub fn lend(&self, bytes: u64) -> candle_core::Result<u64> {
+        let Some(cache) = &self.cache else {
+            return Ok(0);
+        };
+        cache.settle()?;
+        // Nothing queued may still read a slot about to be freed.
+        self.device
+            .cuda_stream()
+            .synchronize()
+            .map_err(candle_err)?;
+        let mut lent = 0_u64;
+        while lent < bytes {
+            let Some(segment) = cache.arena.lock().map_err(candle_err)?.newest() else {
+                break;
+            };
+            let tier = &cache.tiers[segment.class];
+            for &(l, e) in &segment.experts {
+                tier.remove(l, e);
+            }
+            tier.set_capacity(tier.capacity_bytes().saturating_sub(segment.bytes as u64));
+            cache
+                .lent
+                .lock()
+                .map_err(candle_err)?
+                .extend(segment.experts.iter().copied());
+            // The repoints just queued must land before a kernel reads the
+            // table, which they do: they are on the stream the prompt runs on.
+            let freed = cache
+                .arena
+                .lock()
+                .map_err(candle_err)?
+                .release(segment.id)
+                .map_err(candle_err)?;
+            lent += freed as u64;
+        }
+        Ok(lent)
+    }
+
+    /// Refills what [`Self::lend`] gave, as far as the card's free memory
+    /// (less the idle reserve) allows. The copies run on their own
+    /// stream; until they finish decode reads those experts from the host
+    /// as before, and a prompt waits for them.
+    pub fn restore(&self) -> candle_core::Result<()> {
+        let Some(cache) = &self.cache else {
+            return Ok(());
+        };
+        let lent = std::mem::take(&mut *cache.lent.lock().map_err(candle_err)?);
+        if lent.is_empty() {
+            return Ok(());
+        }
+        // A refill still running keeps the table image in use.
+        cache.settle()?;
+        let started = std::time::Instant::now();
+        trim_default_pool(&self.device)?;
+        let synced_ms = started.elapsed().as_millis() as u64;
+        let (free, _) = result::mem_get_info().map_err(candle_err)?;
+        let held = cache.arena.lock().map_err(candle_err)?.bytes();
+        let mut budget = held + (free as u64).saturating_sub(IDLE_RESERVE_MB << 20) as usize;
+        if let CacheSize::Fixed(mb) = cache.size {
+            budget = budget.min((mb << 20) as usize);
+        }
+        // Hottest first: the last segment lent held the coldest.
+        let items: Vec<(u16, u16)> = lent
+            .iter()
+            .rev()
+            .map(|&(l, e)| (l as u16, e as u16))
+            .collect();
+        let filled = self.fill_items(cache, &items, budget, &cache.refill_stream, false)?;
+        // After the copies, on their stream: an entry points at its slot
+        // only once the slot is filled.
+        self.write_table(cache, &cache.refill_stream)?;
+        let event = cache.refill_stream.record_event(None).map_err(candle_err)?;
+        *cache.refill.lock().map_err(candle_err)? = Some(event);
+        tracing::info!(
+            lent = lent.len(),
+            filled,
+            synced_ms,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "expert cache refill queued"
+        );
+        Ok(())
     }
 
     fn copy_blob(&self, layer: &Layer, expert: usize, dst: &mut [u8]) {
@@ -736,48 +1150,6 @@ impl GgufExpertSource {
             }
         }
         Ok(())
-    }
-
-    /// Fills the tier with the profile's hottest experts, so the first
-    /// requests do not pay for its warm-up.
-    fn warm_tier(&self, ranked: &[(u16, u16)]) -> candle_core::Result<usize> {
-        let Some(tier) = &self.tier else {
-            return Ok(0);
-        };
-        let mut workspace = self.workspace.lock().map_err(candle_err)?;
-        let capacity = tier.capacity_bytes();
-        let mut used = 0_u64;
-        let mut by_layer: Vec<Vec<Upload>> = vec![Vec::new(); self.layers.len()];
-        let mut filled = 0;
-        for &(l, e) in ranked {
-            let (l, e) = (l as usize, e as usize);
-            let bytes = self.layers[l].blob_bytes as u64;
-            if used + bytes > capacity {
-                break;
-            }
-            used += bytes;
-            let pending = &mut by_layer[l];
-            tier.get_or_load(l as u32, e as u32, bytes, || -> candle_core::Result<_> {
-                // Filled by `stage_blobs` before first use.
-                let blob = self.tier_pool.alloc(&self.device, bytes as usize)?;
-                pending.push(Upload {
-                    expert: e,
-                    address: device_address(&blob),
-                    in_arena: false,
-                });
-                let repoint = self.point_table_at(l, e, device_address(&blob))?;
-                Ok(ExpertSlot { blob, repoint })
-            })?;
-            filled += 1;
-        }
-        for (l, pending) in by_layer.iter().enumerate() {
-            self.stage_blobs(&mut workspace.staging, &self.layers[l], pending)?;
-            self.device
-                .cuda_stream()
-                .synchronize()
-                .map_err(candle_err)?;
-        }
-        Ok(filled)
     }
 
     /// Copies every expert into page-locked host memory the device can
@@ -898,8 +1270,8 @@ impl GgufExpertSource {
         // SAFETY: a query on a device the open above has initialised.
         let free = unsafe { ffi::neuron_peer_free_bytes(device as i32) } as u64;
         let budget = free.saturating_sub(peer_reserve_mb() << 20);
-        let primary: Vec<Vec<u32>> = match &self.tier {
-            Some(tier) => (0..layers).map(|l| tier.held(l as u32)).collect(),
+        let primary: Vec<Vec<u32>> = match &self.cache {
+            Some(cache) => (0..layers).map(|l| cache.held(l)).collect(),
             None => vec![Vec::new(); layers],
         };
         let blob_bytes: Vec<usize> = self.layers.iter().map(|l| l.blob_bytes).collect();
@@ -976,14 +1348,18 @@ impl GgufExpertSource {
             .as_ref()
             .context("the native prefill needs NEURON_EXPERT_DEVICE_ROUTING=1")?;
         let l = self.layers.get(layer).context("no such expert layer")?;
+        if let Some(cache) = &self.cache {
+            // A refilled expert is readable once its copy has landed.
+            cache.settle()?;
+        }
         let mut held = Vec::new();
         let resident = (0..routing.experts)
             .map(|e| {
                 let slot = self
-                    .tier
+                    .cache
                     .as_ref()
-                    .and_then(|t| t.peek(layer as u32, e as u32))?;
-                let address = device_address(&slot.blob);
+                    .and_then(|c| c.tier(layer).peek(layer as u32, e as u32))?;
+                let address = slot.address;
                 held.push(slot);
                 Some(address)
             })
@@ -1001,7 +1377,7 @@ impl GgufExpertSource {
             host: routing.store.layers[layer].0.cast_const(),
             peer: self
                 .peer
-                .as_ref()
+                .get()
                 .filter(|_| peer_prefill_enabled())
                 .map(|p| PeerShare {
                     handle: p.handle,
@@ -1016,13 +1392,15 @@ impl GgufExpertSource {
         self.layers.iter().map(|l| l.blob_bytes).max().unwrap_or(0)
     }
 
-    /// Points `layer`/`expert`'s table entry at `address` (queued), and
-    /// returns how to point it back. `None` without device routing.
+    /// Points `layer`/`expert`'s table entry at `address` (queued on
+    /// `stream`), and returns how to point it back. `None` without device
+    /// routing.
     fn point_table_at(
         &self,
         layer: usize,
         expert: usize,
         address: u64,
+        stream: *mut c_void,
     ) -> candle_core::Result<Option<Repoint>> {
         let Some(routing) = &self.routing else {
             return Ok(None);
@@ -1030,7 +1408,6 @@ impl GgufExpertSource {
         let experts = routing.table.len() / self.layers.len();
         let entry = device_address(&routing.table) + ((layer * experts + expert) * 8) as u64;
         let host = routing.store.layers[layer].1 + (expert * self.layers[layer].blob_bytes) as u64;
-        let stream = self.device.cuda_stream().cu_stream() as *mut c_void;
         // SAFETY: `entry` is inside the live table.
         let status = unsafe { ffi::neuron_strata_table_set(entry as *mut u64, address, stream) };
         if status != 0 {
@@ -1047,7 +1424,7 @@ impl GgufExpertSource {
     /// counts its uses and admits up to `admit_per_layer` misses, each a
     /// queued copy from the host store and a table write.
     pub fn adapt(&self, layer_index: usize) -> candle_core::Result<()> {
-        let (Some(routing), Some(tier)) = (&self.routing, &self.tier) else {
+        let (Some(routing), Some(cache)) = (&self.routing, &self.cache) else {
             return Ok(());
         };
         let mut guard = routing.pending[layer_index].lock().map_err(candle_err)?;
@@ -1055,6 +1432,12 @@ impl GgufExpertSource {
             return Ok(());
         };
         pending.recorded = false;
+        // A refill's slots must not be evicted or reused while its copies
+        // run; decode learns again once it is done.
+        if cache.refilling() {
+            return Ok(());
+        }
+        let tier = cache.tier(layer_index);
         // SAFETY: the copy above wrote `entries` ids, and the next copy
         // into this buffer is only queued after this read.
         let ids =
@@ -1074,7 +1457,7 @@ impl GgufExpertSource {
             if layer_index + 1 == self.layers.len() {
                 d.steps += 1;
                 if d.steps.is_multiple_of(d.policy.every.max(1)) {
-                    self.swap_round(&mut d, routing.experts, tier)?;
+                    self.swap_round(&mut d, routing.experts, cache)?;
                 }
             }
             return Ok(());
@@ -1084,62 +1467,53 @@ impl GgufExpertSource {
         used.dedup();
         drop(guard);
 
-        let layer = &self.layers[layer_index];
-        let host_base = routing.store.layers[layer_index].0;
-        let stream = self.device.cuda_stream().cu_stream() as *mut c_void;
         let mut admitted = 0;
         for e in used {
             let e = e as usize;
             if self.peer_holds(layer_index, e) {
                 continue;
             }
-            if admitted >= routing.admit_per_layer {
+            if tier.contains(layer_index as u32, e as u32) || admitted >= routing.admit_per_layer {
+                // A hit refreshes it; a miss over the budget still counts.
                 tier.touch(layer_index as u32, e as u32);
                 continue;
             }
-            tier.get_or_load(
-                layer_index as u32,
-                e as u32,
-                layer.blob_bytes as u64,
-                || -> candle_core::Result<_> {
-                    admitted += 1;
-                    self.admit_slot(layer_index, e, host_base, stream)
-                },
-            )?;
+            admitted += 1;
+            self.admit(cache, layer_index, e)?;
         }
         Ok(())
     }
 
     fn peer_holds(&self, layer: usize, expert: usize) -> bool {
-        self.peer.as_ref().is_some_and(|p| p.holds(layer, expert))
+        self.peer.get().is_some_and(|p| p.holds(layer, expert))
     }
 
-    /// A tier slot for `layer`/`expert`, copied from the pinned store and
-    /// with the table pointed at it (both queued on `stream`).
-    fn admit_slot(
-        &self,
-        layer_index: usize,
-        e: usize,
-        host_base: *mut u8,
-        stream: *mut c_void,
-    ) -> candle_core::Result<ExpertSlot> {
-        let layer = &self.layers[layer_index];
-        let blob = self.tier_pool.alloc(&self.device, layer.blob_bytes)?;
-        // SAFETY: the source is this expert's pinned copy and the slot was
-        // just allocated at its size.
-        let status = unsafe {
-            ffi::neuron_strata_copy_to_device(
-                device_address(&blob) as *mut c_void,
-                host_base.add(e * layer.blob_bytes).cast(),
-                layer.blob_bytes,
-                stream,
-            )
-        };
-        if status != 0 {
-            candle_core::bail!("expert admission copy failed with CUDA status {status}");
+    /// Admits expert `e` of `layer`, evicting its size class's least
+    /// recently used to make room. The copy from the pinned store and the
+    /// table write are queued on the decode stream. Returns whether it
+    /// was admitted: not when no slot came free.
+    fn admit(&self, cache: &Cache, layer: usize, e: usize) -> candle_core::Result<bool> {
+        let bytes = cache.slot_bytes(layer);
+        let main = self.device.cuda_stream();
+        let out = cache.tier(layer).get_or_load(
+            layer as u32,
+            e as u32,
+            bytes,
+            || -> Result<_, AdmitError> {
+                let slot = cache
+                    .arena
+                    .lock()
+                    .map_err(|err| AdmitError::Cuda(candle_err(err)))?
+                    .take(cache.class_of[layer], (layer as u32, e as u32))
+                    .ok_or(AdmitError::NoSlot)?;
+                Ok(self.slot_for(cache, layer, e, slot, &main, true)?)
+            },
+        );
+        match out {
+            Ok(_) => Ok(true),
+            Err(AdmitError::NoSlot) => Ok(false),
+            Err(AdmitError::Cuda(err)) => Err(err),
         }
-        let repoint = self.point_table_at(layer_index, e, device_address(&blob))?;
-        Ok(ExpertSlot { blob, repoint })
     }
 
     /// One round of decayed-count admission: plan from the counts so far,
@@ -1149,28 +1523,16 @@ impl GgufExpertSource {
         &self,
         d: &mut Decayed,
         experts: usize,
-        tier: &ExpertTier<ExpertSlot>,
+        cache: &Cache,
     ) -> candle_core::Result<()> {
-        let Some(routing) = &self.routing else {
-            return Ok(());
-        };
-        let swaps =
-            super::tier_policy::plan_swaps(&d.policy, &d.usage, experts, |l| tier.held(l as u32));
+        let swaps = super::tier_policy::plan_swaps(&d.policy, &d.usage, experts, |l| cache.held(l));
         let decay = d.policy.decay;
         d.usage.iter_mut().for_each(|c| *c *= decay);
-        let stream = self.device.cuda_stream().cu_stream() as *mut c_void;
         for swap in swaps {
-            let layer = &self.layers[swap.layer];
-            if !tier.remove(swap.layer as u32, swap.evict) {
+            if !cache.tier(swap.layer).remove(swap.layer as u32, swap.evict) {
                 continue;
             }
-            let host_base = routing.store.layers[swap.layer].0;
-            tier.get_or_load(
-                swap.layer as u32,
-                swap.admit,
-                layer.blob_bytes as u64,
-                || self.admit_slot(swap.layer, swap.admit as usize, host_base, stream),
-            )?;
+            self.admit(cache, swap.layer, swap.admit as usize)?;
         }
         Ok(())
     }
@@ -1297,7 +1659,7 @@ impl GgufExpertSource {
         let miss_src = device_address(ws.miss_src.as_ref().expect("allocated"));
         let n_miss = device_address(ws.n_miss.as_ref().expect("allocated"));
         let q8 = device_address(ws.q8.as_ref().expect("allocated"));
-        let (skip, owner) = match &self.peer {
+        let (skip, owner) = match self.peer.get() {
             Some(peer) => {
                 if entries > TIER_ADMIT_MAX_ROWS * PEER_MAX_K {
                     candle_core::bail!(
@@ -1399,7 +1761,7 @@ impl GgufExpertSource {
             if status != 0 {
                 candle_core::bail!("grouped expert kernel failed with CUDA status {status}");
             }
-            if let Some(peer) = &self.peer {
+            if let Some(peer) = self.peer.get() {
                 let status = ffi::neuron_peer_join(
                     peer.handle,
                     owner as *const i32,
@@ -1424,7 +1786,7 @@ impl GgufExpertSource {
         ids: u64,
         entries: usize,
     ) -> candle_core::Result<()> {
-        let (Some(routing), Some(_)) = (&self.routing, &self.tier) else {
+        let (Some(routing), Some(_)) = (&self.routing, &self.cache) else {
             return Ok(());
         };
         let mut guard = routing.pending[layer_index].lock().map_err(candle_err)?;
@@ -1500,29 +1862,46 @@ impl GgufExpertSource {
         let mut misses = Vec::new();
         let mut uploads: Vec<Upload> = Vec::new();
         for (g, &e) in active.iter().enumerate() {
-            let slot = match &self.tier {
-                Some(tier) if admit => Some(tier.get_or_load(
-                    layer_index as u32,
-                    e as u32,
-                    layer.blob_bytes as u64,
-                    || -> candle_core::Result<_> {
-                        // Filled by `stage_blobs` before the launch.
-                        let blob = self.tier_pool.alloc(&self.device, layer.blob_bytes)?;
-                        uploads.push(Upload {
-                            expert: e,
-                            address: device_address(&blob),
-                            in_arena: false,
-                        });
-                        let repoint = self.point_table_at(layer_index, e, device_address(&blob))?;
-                        Ok(ExpertSlot { blob, repoint })
-                    },
-                )?),
-                Some(tier) => tier.peek(layer_index as u32, e as u32),
+            let slot = match &self.cache {
+                Some(cache) if admit => {
+                    let bytes = cache.slot_bytes(layer_index);
+                    let main = self.device.cuda_stream();
+                    let loaded = cache.tier(layer_index).get_or_load(
+                        layer_index as u32,
+                        e as u32,
+                        bytes,
+                        || -> Result<_, AdmitError> {
+                            let slot = cache
+                                .arena
+                                .lock()
+                                .map_err(|err| AdmitError::Cuda(candle_err(err)))?
+                                .take(cache.class_of[layer_index], (layer_index as u32, e as u32))
+                                .ok_or(AdmitError::NoSlot)?;
+                            // With device routing the copy is queued here;
+                            // without, `stage_blobs` fills it before the launch.
+                            let expert = self.slot_for(cache, layer_index, e, slot, &main, true)?;
+                            if self.routing.is_none() {
+                                uploads.push(Upload {
+                                    expert: e,
+                                    address: slot.address,
+                                    in_arena: false,
+                                });
+                            }
+                            Ok(expert)
+                        },
+                    );
+                    match loaded {
+                        Ok(slot) => Some(slot),
+                        Err(AdmitError::NoSlot) => None,
+                        Err(AdmitError::Cuda(err)) => return Err(err),
+                    }
+                }
+                Some(cache) => cache.tier(layer_index).peek(layer_index as u32, e as u32),
                 None => None,
             };
             match slot {
                 Some(slot) => {
-                    addresses[g] = device_address(&slot.blob);
+                    addresses[g] = slot.address;
                     held.push(slot);
                 }
                 None => misses.push((g, e)),

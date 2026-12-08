@@ -193,6 +193,15 @@ struct NativeDecode {
 /// The vision tower and the device it runs on, which need not be the
 /// language model's: on a host with a second card it sits there, and only
 /// its output crosses to the model.
+/// What encoding one image of `patches` patches takes on the tower's
+/// card, at most: its attention holds three `heads x patches^2` bf16
+/// score tensors at once (16 heads), besides activations of ~64 KiB a
+/// patch across a block, and a fixed margin.
+#[cfg(feature = "strata-kernels")]
+fn vision_encode_bytes(patches: u64) -> u64 {
+    3 * 16 * 2 * patches * patches + (64 << 10) * patches + (256 << 20)
+}
+
 pub struct Vision {
     tower: VisionTower,
     device: Device,
@@ -1082,6 +1091,21 @@ impl Qwen4ExpForCausalLM {
         let factor = self
             .vision_grid_factor()
             .context("this model was loaded without its vision tower")?;
+        // The tower runs in candle, outside the engine's prompt path, so
+        // the room it needs is borrowed from the expert cache first
+        // (#433); the prompt that follows returns it.
+        #[cfg(feature = "strata-kernels")]
+        if let (Some(native), Some(vision)) = (&self.native, &self.vision) {
+            let patch = vision.tower.config().patch_size;
+            let largest = image_pixels
+                .iter()
+                .map(|t| t.dims3().map(|(_, h, w)| (h / patch) * (w / patch)))
+                .collect::<candle_core::Result<Vec<_>>>()?
+                .into_iter()
+                .max()
+                .unwrap_or(0) as u64;
+            native.decoder.borrow(vision_encode_bytes(largest))?;
+        }
         let mut rows = Vec::with_capacity(image_pixels.len());
         for (i, img) in image_pixels.iter().enumerate() {
             rows.push(

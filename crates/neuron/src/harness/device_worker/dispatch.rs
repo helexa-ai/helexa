@@ -1014,9 +1014,16 @@ fn query_vram(state: &DeviceWorkerState) -> anyhow::Result<(u64, u64)> {
     // reads from the current context on the calling thread; since we
     // bound on startup and we never spawn child threads from this
     // worker, the binding holds.
+    // The native expert cache gives its memory to a prompt that needs it
+    // (#433), so to what a request may use it counts as free.
+    #[cfg(feature = "strata-kernels")]
+    let lendable_mb =
+        crate::harness::arch::qwen4_exp::native_experts::lendable_mb(state.device_index as usize);
+    #[cfg(not(feature = "strata-kernels"))]
+    let lendable_mb = 0;
     match result::mem_get_info() {
         Ok((free, total)) => Ok((
-            (free / (1024 * 1024)) as u64,
+            (free / (1024 * 1024)) as u64 + lendable_mb,
             (total / (1024 * 1024)) as u64,
         )),
         Err(e) => Err(anyhow::anyhow!("mem_get_info: {e:?}")),
@@ -1489,7 +1496,15 @@ fn load_dense_inner(
                 model.attach_vision(vision);
             }
             #[cfg(feature = "strata-kernels")]
-            attach_native_decoder(&mut model, &cfg, device, native_experts, dense_source)?;
+            {
+                let source = native_experts.clone();
+                attach_native_decoder(&mut model, &cfg, device, native_experts, dense_source)?;
+                // Last, so a cache sized from free memory sees what the
+                // rest of the model left (#433).
+                if let Some(source) = source {
+                    source.fill().context("fill the expert cache")?;
+                }
+            }
             #[cfg(not(feature = "strata-kernels"))]
             let _ = (native_experts, dense_source);
             Ok(ModelArch::Qwen4Exp(Box::new(model)))
@@ -1572,10 +1587,33 @@ fn native_expert_source(
     ExternalExperts,
     Option<std::sync::Arc<crate::harness::arch::qwen4_exp::native_experts::GgufExpertSource>>,
 )> {
-    use crate::harness::arch::qwen4_exp::native_experts::{GgufExpertSource, NativeExpertFactory};
+    use crate::harness::arch::qwen4_exp::native_experts::{
+        CacheSize, GgufExpertSource, NativeExpertFactory,
+    };
     let Some(path) = std::env::var_os("NEURON_STRATA_EXPERT_GGUF").filter(|_| experts_on_host)
     else {
         return Ok((None, None));
+    };
+    // A budget the operator named is kept (an A/B instrument). Without
+    // one, the native engine as the only path sizes the cache from what
+    // the card has left, since its prompt path borrows from the cache
+    // what a prompt needs (#433). Anything else has no cache: candle's
+    // prompt path would need the memory the cache took.
+    let env_is = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
+    let size = match tier_budget_mb {
+        Some(mb) => CacheSize::Fixed(mb),
+        None if [
+            "NEURON_NATIVE_DECODE",
+            "NEURON_NATIVE_PREFILL",
+            "NEURON_NATIVE_ONLY",
+            "NEURON_EXPERT_DEVICE_ROUTING",
+        ]
+        .iter()
+        .all(|k| env_is(k)) =>
+        {
+            CacheSize::Free
+        }
+        None => CacheSize::Off,
     };
     let text = &cfg.text_config;
     let source = GgufExpertSource::open(
@@ -1585,7 +1623,7 @@ fn native_expert_source(
         text.num_experts,
         text.hidden_size,
         text.moe_intermediate_size,
-        tier_budget_mb,
+        size,
     )?;
     let source = std::sync::Arc::new(source);
     Ok((

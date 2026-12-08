@@ -27,7 +27,7 @@ use super::scratch::Carve;
 use super::weights::{DeviceTensor, Gguf};
 use crate::cuda::strata as ffi;
 use crate::harness::arch::qwen4_exp::config::TextConfig;
-use crate::harness::arch::qwen4_exp::native_experts::GgufExpertSource;
+use crate::harness::arch::qwen4_exp::native_experts::{GgufExpertSource, trim_default_pool};
 
 /// Positions are written for every query-head row the rotary reads.
 const POSITION_SLOTS: usize = 32;
@@ -128,6 +128,9 @@ pub struct NativeDecoder {
     host_step: HostStep,
     vocab: usize,
     prefill: Option<Prefill>,
+    /// The last prompt buffers' size: `(cap, bytes)`, which the next
+    /// prompt's borrowing is estimated from (#433).
+    prefill_bytes: Option<(usize, u64)>,
     /// An image prompt's M-RoPE positions, `[max_len][3]` (t, h, w),
     /// allocated by the first one.
     mrope: Option<CudaSlice<i32>>,
@@ -276,6 +279,7 @@ impl NativeDecoder {
             host_step: HostStep(host),
             vocab: cfg.vocab_size,
             prefill: None,
+            prefill_bytes: None,
             mrope: None,
             ple: PleNative::load(gguf, ple_layers[0], &s)?,
             ple_layer: ple_layers[0],
@@ -332,6 +336,7 @@ impl NativeDecoder {
     /// The host-side tier work between steps: what the experts learned
     /// from the last step, and admissions.
     pub fn adapt(&self) -> Result<()> {
+        self.experts.restore().context("refill the expert cache")?;
         for l in 0..self.layers.len() {
             self.experts.adapt(l)?;
         }
@@ -619,17 +624,28 @@ impl NativeDecoder {
             let slice = storage.as_cuda_slice::<f32>()?;
             address(slice) + (layout.start_offset() * 4) as u64
         };
-        let cap = chunk.max(1);
-        if self
-            .prefill
-            .as_ref()
-            .is_none_or(|p| p.cap < cap.min(ids.len()))
-        {
+        let want = chunk.max(1).min(ids.len()).max(64);
+        if self.prefill.as_ref().is_none_or(|p| p.cap < want) {
             // Free the old buffers before the new ones are taken.
             self.prefill = None;
-            self.prefill = Some(self.prefill_buffers(cap.min(ids.len()).max(64))?);
+            self.prefill = Some(self.prefill_buffers_borrowed(want)?);
         }
-        let cap = self.prefill.as_ref().map_or(cap, |p| p.cap);
+        let ran = self.prefill_chunks(ids, pos0, rows, images);
+        // The buffers are a prompt's alone. The expert cache gets back
+        // what it lent them at the next step's `adapt` (#433), after the
+        // first token rather than before it.
+        self.prefill = None;
+        ran
+    }
+
+    fn prefill_chunks(
+        &mut self,
+        ids: &[u32],
+        pos0: usize,
+        rows: u64,
+        images: Option<&PromptImages<'_>>,
+    ) -> Result<()> {
+        let cap = self.prefill.as_ref().context("no prompt buffers")?.cap;
         let images = match images {
             Some(i) => Some((i, image_address(i.embeds)?)),
             None => None,
@@ -653,18 +669,105 @@ impl NativeDecoder {
         Ok(())
     }
 
-    fn prefill_buffers(&self, cap: usize) -> Result<Prefill> {
-        // Expert slots the prompt path streams through. Each layer's MoE
-        // block queues the next layer's copies here (`PrefillMoe::prefetch`),
-        // so the ring should hold a layer's streamed experts: on a 5090 with
-        // a 7 GB tier and a peer card that is ~230, and 256 slots (~900 MB
-        // at UD-IQ4_XS's largest blob) let a 16k chunk's copies run through
-        // the next layer's mixer instead of stopping at 128 slots and
-        // stalling its experts. Short chunks prefetch less of it.
-        let ring: usize = std::env::var("NEURON_PREFILL_RING")
+    /// Makes at least `bytes` free on the card, borrowing from the expert
+    /// cache what is missing (#433): for work outside the engine's prompt
+    /// path that needs room, such as encoding a prompt's images. What is
+    /// lent comes back after the next prompt, or with [`Self::give_back`].
+    pub fn borrow(&self, bytes: u64) -> Result<()> {
+        let free = self.free_bytes()?;
+        if bytes > free {
+            self.experts.lend(bytes - free)?;
+        }
+        Ok(())
+    }
+
+    /// Refills what [`Self::borrow`] took, when no prompt followed it.
+    pub fn give_back(&self) -> Result<()> {
+        self.experts.restore().context("refill the expert cache")
+    }
+
+    /// The card's free memory once the device pool has returned what it
+    /// keeps unused.
+    fn free_bytes(&self) -> Result<u64> {
+        trim_default_pool(&self.device)?;
+        let (free, _) = candle_core::cuda_backend::cudarc::driver::result::mem_get_info()
+            .map_err(|e| anyhow::anyhow!("mem_get_info: {e}"))?;
+        Ok(free as u64)
+    }
+
+    /// The prompt buffers for `cap` tokens, borrowing from the expert
+    /// cache what the card lacks (#433). How much is estimated from the
+    /// last prompt's buffers; one that still runs out of memory borrows
+    /// more and tries again.
+    fn prefill_buffers_borrowed(&mut self, cap: usize) -> Result<Prefill> {
+        // What the buffers take, plus room for the work a chunk allocates
+        // as it runs (cuBLAS workspaces, the logits).
+        const MARGIN: u64 = 512 << 20;
+        const MORE: u64 = 1 << 30;
+        let ring = (Self::ring_slots() * self.experts.max_blob_bytes().div_ceil(256) * 256) as u64;
+        let per_token = match self.prefill_bytes {
+            Some((c, bytes)) if c >= 1024 => bytes.saturating_sub(ring) / c as u64,
+            // 16k tokens took 6.4 GB besides the ring on Qwen3.8-Flash-Next.
+            _ => 400 << 10,
+        };
+        let need = ring + per_token * cap as u64 + MARGIN;
+        let started = std::time::Instant::now();
+        let mut free = self.free_bytes()?;
+        let mut lent = 0;
+        if need > free {
+            lent = self.experts.lend(need - free)?;
+            free += lent;
+        }
+        let lent_at = started.elapsed();
+        let mut tries = 0;
+        loop {
+            match self.prefill_buffers(cap) {
+                Ok(p) => {
+                    let after = self.free_bytes()?;
+                    self.prefill_bytes = Some((cap, free.saturating_sub(after)));
+                    if lent > 0 {
+                        tracing::info!(
+                            cap,
+                            need_mb = need >> 20,
+                            lent_mb = lent >> 20,
+                            lend_ms = lent_at.as_millis() as u64,
+                            alloc_ms = (started.elapsed() - lent_at).as_millis() as u64,
+                            "prompt borrows from the expert cache"
+                        );
+                    }
+                    return Ok(p);
+                }
+                Err(e) if format!("{e:#}").contains("OUT_OF_MEMORY") && tries < 8 => {
+                    tries += 1;
+                    let more = self.experts.lend(MORE)?;
+                    if more == 0 {
+                        return Err(e.context("the expert cache has nothing left to lend"));
+                    }
+                    lent += more;
+                    tracing::info!(cap, lent_mb = more >> 20, "prompt borrows more");
+                    free = self.free_bytes()?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Expert slots the prompt path streams through. Each layer's MoE
+    /// block queues the next layer's copies here (`PrefillMoe::prefetch`),
+    /// so the ring should hold a layer's streamed experts: on a 5090 with
+    /// a 7 GB tier and a peer card that is ~230, and 256 slots (~900 MB
+    /// at UD-IQ4_XS's largest blob) let a 16k chunk's copies run through
+    /// the next layer's mixer instead of stopping at 128 slots and
+    /// stalling its experts. Short chunks prefetch less of it.
+    fn ring_slots() -> usize {
+        std::env::var("NEURON_PREFILL_RING")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(256);
+            .unwrap_or(256)
+    }
+
+    fn prefill_buffers(&self, cap: usize) -> Result<Prefill> {
+        let ring = Self::ring_slots();
         let d = &self.device;
         // Measured by carving an empty region, then carved for real.
         let shared_bytes = {
