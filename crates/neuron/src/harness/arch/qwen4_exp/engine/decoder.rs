@@ -863,7 +863,10 @@ impl NativeDecoder {
         // What the buffers take, plus room for the work a chunk allocates
         // as it runs (cuBLAS workspaces, the logits).
         const MARGIN: u64 = 512 << 20;
-        const MORE: u64 = 1 << 30;
+        // A short estimate misses by a few hundred megabytes: what it
+        // borrows past that stays off the cache for the whole prompt,
+        // while a retry costs milliseconds.
+        const MORE: u64 = 256 << 20;
         let slot = (self.experts.max_blob_bytes().div_ceil(256) * 256) as u64;
         let per_token = match self.prefill_bytes {
             Some((c, bytes)) if c >= 1024 => bytes / c as u64,
@@ -910,7 +913,7 @@ impl NativeDecoder {
                     }
                     return Ok(p);
                 }
-                Err(e) if format!("{e:#}").contains("OUT_OF_MEMORY") && tries < 8 => {
+                Err(e) if format!("{e:#}").contains("OUT_OF_MEMORY") && tries < 32 => {
                     tries += 1;
                     let more = self.experts.lend(MORE)?;
                     if more == 0 {
