@@ -303,6 +303,44 @@ impl Cache {
     }
 }
 
+/// Host-to-device copies collected to be queued in one call
+/// ([`ffi::neuron_strata_copy_batch_to_device`]), which the driver takes at
+/// once where single copies past its queue depth hold the host.
+#[derive(Default)]
+struct CopyBatch {
+    dsts: Vec<*mut c_void>,
+    srcs: Vec<*const c_void>,
+    sizes: Vec<usize>,
+}
+
+impl CopyBatch {
+    fn push(&mut self, dst: u64, pinned_src: *const c_void, bytes: usize) {
+        self.dsts.push(dst as *mut c_void);
+        self.srcs.push(pinned_src);
+        self.sizes.push(bytes);
+    }
+
+    /// Queues the copies on `stream`. The sources are the pinned store,
+    /// which outlives every copy.
+    fn queue(self, stream: &CudaStream) -> candle_core::Result<()> {
+        // SAFETY: three arrays of `len` entries, read during the call; each
+        // destination is a slot of at least its size.
+        let status = unsafe {
+            ffi::neuron_strata_copy_batch_to_device(
+                self.dsts.as_ptr(),
+                self.srcs.as_ptr(),
+                self.sizes.as_ptr(),
+                self.dsts.len(),
+                stream.cu_stream() as *mut c_void,
+            )
+        };
+        if status != 0 {
+            candle_core::bail!("expert copies failed with CUDA status {status}");
+        }
+        Ok(())
+    }
+}
+
 /// Why an expert was not admitted.
 enum AdmitError {
     /// No free slot of its class: a slot evicted to make room is still
@@ -868,53 +906,66 @@ impl GgufExpertSource {
     ) -> candle_core::Result<usize> {
         let mut filled = 0;
         let mut staged: Vec<Vec<Upload>> = vec![Vec::new(); self.layers.len()];
-        for &(l, e) in items {
-            let (l, e) = (l as usize, e as usize);
-            if self.peer_holds(l, e) || cache.tier(l).contains(l as u32, e as u32) {
-                continue;
-            }
-            let class = cache.class_of[l];
-            let slot = {
-                let mut arena = cache.arena.lock().map_err(candle_err)?;
-                loop {
-                    if let Some(slot) = arena.take(class, (l as u32, e as u32)) {
-                        break Some(slot);
-                    }
-                    let room = budget.saturating_sub(arena.bytes());
-                    match arena.grow(class, room) {
-                        Ok(0) => break None,
-                        Ok(slots) => {
-                            let tier = &cache.tiers[class];
-                            let add = (slots * arena.slot_bytes(class)) as u64;
-                            tier.set_capacity(tier.capacity_bytes() + add);
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                error = %err,
-                                "the expert cache stops short of its budget"
-                            );
-                            break None;
-                        }
-                    }
+        // Without per-expert table writes, which must follow their own
+        // copy, the copies go to the driver in one call.
+        let mut batch = (!write_table).then(CopyBatch::default);
+        let admitted = (|| -> candle_core::Result<()> {
+            for &(l, e) in items {
+                let (l, e) = (l as usize, e as usize);
+                if self.peer_holds(l, e) || cache.tier(l).contains(l as u32, e as u32) {
+                    continue;
                 }
-            };
-            let Some(slot) = slot else {
-                continue;
-            };
-            let expert = self.slot_for(cache, l, e, slot, stream, write_table)?;
-            if self.routing.is_none() {
-                staged[l].push(Upload {
-                    expert: e,
-                    address: slot.address,
-                    in_arena: false,
-                });
+                let class = cache.class_of[l];
+                let slot = {
+                    let mut arena = cache.arena.lock().map_err(candle_err)?;
+                    loop {
+                        if let Some(slot) = arena.take(class, (l as u32, e as u32)) {
+                            break Some(slot);
+                        }
+                        let room = budget.saturating_sub(arena.bytes());
+                        match arena.grow(class, room) {
+                            Ok(0) => break None,
+                            Ok(slots) => {
+                                let tier = &cache.tiers[class];
+                                let add = (slots * arena.slot_bytes(class)) as u64;
+                                tier.set_capacity(tier.capacity_bytes() + add);
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "the expert cache stops short of its budget"
+                                );
+                                break None;
+                            }
+                        }
+                    }
+                };
+                let Some(slot) = slot else {
+                    continue;
+                };
+                let expert =
+                    self.slot_for(cache, l, e, slot, stream, write_table, batch.as_mut())?;
+                if self.routing.is_none() {
+                    staged[l].push(Upload {
+                        expert: e,
+                        address: slot.address,
+                        in_arena: false,
+                    });
+                }
+                let bytes = cache.slot_bytes(l);
+                cache.tier(l).get_or_load(l as u32, e as u32, bytes, || {
+                    Ok::<_, candle_core::Error>(expert)
+                })?;
+                filled += 1;
             }
-            let bytes = cache.slot_bytes(l);
-            cache.tier(l).get_or_load(l as u32, e as u32, bytes, || {
-                Ok::<_, candle_core::Error>(expert)
-            })?;
-            filled += 1;
+            Ok(())
+        })();
+        // Queued even after an error: the experts admitted so far are in
+        // the tier, and their slots must hold them.
+        if let Some(batch) = batch {
+            batch.queue(stream)?;
         }
+        admitted?;
         if self.routing.is_none() {
             let mut workspace = self.workspace.lock().map_err(candle_err)?;
             for (l, pending) in staged.iter().enumerate() {
@@ -929,9 +980,10 @@ impl GgufExpertSource {
     }
 
     /// Makes `slot` expert `e` of `layer`: with device routing, its copy
-    /// from the pinned store is queued on `stream`, and with
-    /// `write_table` its table write after it (without routing, the
-    /// caller stages the blob).
+    /// from the pinned store is queued on `stream` (or added to `batch`,
+    /// for the caller to queue), and with `write_table` its table write
+    /// after it (without routing, the caller stages the blob).
+    #[allow(clippy::too_many_arguments)]
     fn slot_for(
         &self,
         cache: &Cache,
@@ -940,6 +992,7 @@ impl GgufExpertSource {
         slot: SlotRef,
         stream: &CudaStream,
         write_table: bool,
+        batch: Option<&mut CopyBatch>,
     ) -> candle_core::Result<ExpertSlot> {
         let raw = stream.cu_stream() as *mut c_void;
         // Owned from here, so an error below returns the slot.
@@ -951,18 +1004,29 @@ impl GgufExpertSource {
         };
         if let Some(routing) = &self.routing {
             let blob = self.layers[layer].blob_bytes;
-            // SAFETY: the source is the expert's pinned copy, the
-            // destination a slot of at least its size.
-            let status = unsafe {
-                ffi::neuron_strata_copy_to_device(
-                    slot.address as *mut c_void,
-                    routing.store.layers[layer].0.add(e * blob).cast(),
-                    blob,
-                    raw,
-                )
-            };
-            if status != 0 {
-                candle_core::bail!("expert copy failed with CUDA status {status}");
+            // SAFETY: an offset inside the layer's pinned store.
+            let src = unsafe { routing.store.layers[layer].0.add(e * blob) }.cast_const();
+            match batch {
+                // A table write queued now would land before the copy.
+                Some(_) if write_table => {
+                    candle_core::bail!("a batched expert copy cannot take its own table write")
+                }
+                Some(batch) => batch.push(slot.address, src.cast(), blob),
+                None => {
+                    // SAFETY: the source is the expert's pinned copy, the
+                    // destination a slot of at least its size.
+                    let status = unsafe {
+                        ffi::neuron_strata_copy_to_device(
+                            slot.address as *mut c_void,
+                            src.cast(),
+                            blob,
+                            raw,
+                        )
+                    };
+                    if status != 0 {
+                        candle_core::bail!("expert copy failed with CUDA status {status}");
+                    }
+                }
             }
         }
         expert.repoint = if write_table {
@@ -1620,7 +1684,7 @@ impl GgufExpertSource {
                     .map_err(|err| AdmitError::Cuda(candle_err(err)))?
                     .take(cache.class_of[layer], (layer as u32, e as u32))
                     .ok_or(AdmitError::NoSlot)?;
-                Ok(self.slot_for(cache, layer, e, slot, &main, true)?)
+                Ok(self.slot_for(cache, layer, e, slot, &main, true, None)?)
             },
         );
         match out {
@@ -1992,7 +2056,8 @@ impl GgufExpertSource {
                                 .ok_or(AdmitError::NoSlot)?;
                             // With device routing the copy is queued here;
                             // without, `stage_blobs` fills it before the launch.
-                            let expert = self.slot_for(cache, layer_index, e, slot, &main, true)?;
+                            let expert =
+                                self.slot_for(cache, layer_index, e, slot, &main, true, None)?;
                             if self.routing.is_none() {
                                 uploads.push(Upload {
                                     expert: e,
