@@ -18,6 +18,10 @@
 //! since candle's partial sort leaves the `k` in an unspecified order;
 //! the same seed always draws the same tokens here.
 //!
+//! `ArgMax` (greedy) is drawn here too, with candle's tie and NaN rules.
+//! Logits that are already a contiguous f32 tensor on the host are read
+//! in place, not copied.
+//!
 //! Every other mode, and inputs the fast path does not cover (a `k` of
 //! zero or the whole vocabulary, a temperature that is not positive, a
 //! NaN logit), go to candle unchanged.
@@ -47,18 +51,23 @@ impl Sampler {
     /// The next token from `logits` (the vocabulary's, any float dtype).
     pub fn sample(&mut self, logits: &Tensor) -> Result<u32> {
         let (k, p, temperature) = match self.sampling {
+            Sampling::ArgMax => {
+                return match with_values(logits, argmax)? {
+                    Some(id) => Ok(id),
+                    None => self.candle.sample(logits),
+                };
+            }
             Sampling::TopK { k, temperature } => (k, None, temperature),
             Sampling::TopKThenTopP { k, p, temperature } => (k, Some(p as f32), temperature),
             _ => return self.candle.sample(logits),
         };
-        let values = logits
-            .to_dtype(DType::F32)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
-        if k == 0 || k >= values.len() || temperature <= 0.0 {
-            return self.candle.sample(logits);
-        }
-        match nucleus(&values, k, p, temperature as f32) {
+        let drawn = with_values(logits, |values| {
+            if k == 0 || k >= values.len() || temperature <= 0.0 {
+                return None;
+            }
+            nucleus(values, k, p, temperature as f32)
+        })?;
+        match drawn {
             Some((ids, prs)) => {
                 let pick = WeightedIndex::new(&prs)
                     .map_err(candle_core::Error::wrap)?
@@ -68,6 +77,53 @@ impl Sampler {
             None => self.candle.sample(logits),
         }
     }
+}
+
+/// `f` over the logits as one f32 slice: in place when they are already
+/// a contiguous f32 tensor on the host (the usual case, a decode step's
+/// logits as the engine returns them), otherwise from a copy.
+fn with_values<R>(logits: &Tensor, f: impl FnOnce(&[f32]) -> Option<R>) -> Result<Option<R>> {
+    if logits.dtype() == DType::F32 {
+        let (storage, layout) = logits.storage_and_layout();
+        if let candle_core::Storage::Cpu(candle_core::CpuStorage::F32(all)) = &*storage
+            && let Some((from, to)) = layout.contiguous_offsets()
+        {
+            return Ok(f(&all[from..to]));
+        }
+    }
+    let values = logits
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    Ok(f(&values))
+}
+
+/// candle's argmax over a vector, which keeps the first value that no
+/// later one exceeds: the first index of the largest value, NaNs
+/// skipped, or index 0 when the first value is NaN. `None` for an empty
+/// slice. A lane-wise max over the whole slice, then the first index
+/// holding it, rather than one dependent compare per value.
+fn argmax(values: &[f32]) -> Option<u32> {
+    const LANES: usize = 16;
+    let first = *values.first()?;
+    if first.is_nan() {
+        return Some(0);
+    }
+    let mut lanes = [first; LANES];
+    let (blocks, tail) = values.as_chunks::<LANES>();
+    for block in blocks {
+        for (m, &x) in lanes.iter_mut().zip(block) {
+            // A NaN compares false and is skipped, as in candle.
+            *m = if x > *m { x } else { *m };
+        }
+    }
+    let mut max = first;
+    for &x in lanes.iter().chain(tail) {
+        if x > max {
+            max = x;
+        }
+    }
+    values.iter().position(|&x| x == max).map(|i| i as u32)
 }
 
 /// The tokens a draw is made from and their weights: the `k` largest of
@@ -262,6 +318,66 @@ mod tests {
         assert!((share - 0.625).abs() < 0.02, "{share}");
         let mut again = Sampler::from_sampling(7, sampling);
         assert!(draws.iter().all(|&d| d == again.sample(&t).unwrap()));
+    }
+
+    /// Greedy picks what candle's argmax picks, ties and NaNs included,
+    /// for logits read in place and for ones that must be copied.
+    #[test]
+    fn greedy_is_candle_s_argmax() {
+        let candle = |v: &[f32]| {
+            let t = Tensor::from_vec(v.to_vec(), v.len(), &Device::Cpu).unwrap();
+            LogitsProcessor::from_sampling(0, Sampling::ArgMax)
+                .sample(&t)
+                .unwrap()
+        };
+        let mut cases: Vec<Vec<f32>> = vec![
+            vec![1.0],
+            vec![f32::NAN, 5.0, 2.0],
+            vec![1.0, f32::NAN, 5.0, f32::NAN],
+            vec![-0.0, 0.0, -1.0],
+            vec![0.0, -0.0, -1.0],
+            vec![f32::NEG_INFINITY; 40],
+            vec![f32::INFINITY, 1.0, f32::INFINITY],
+        ];
+        // Ties in different lanes and blocks, and in the tail, at lengths
+        // around the lane width; the second of two equal maxima first in
+        // its lane but later in the slice must lose.
+        for len in [15usize, 16, 17, 31, 33, 100, 1000] {
+            for (a, b) in [(3usize, 19usize), (17, 2), (0, len - 1), (len - 1, len - 2)] {
+                if a >= len || b >= len {
+                    continue;
+                }
+                let mut v: Vec<f32> = (0..len).map(|i| ((i * 7919) % 97) as f32 * 0.01).collect();
+                v[a] = 9.0;
+                v[b] = 9.0;
+                cases.push(v.clone());
+                v[(a + b) / 2] = f32::NAN;
+                cases.push(v);
+            }
+        }
+        let mut s = Sampler::from_sampling(0, Sampling::ArgMax);
+        for v in &cases {
+            let t = Tensor::from_vec(v.clone(), v.len(), &Device::Cpu).unwrap();
+            assert_eq!(s.sample(&t).unwrap(), candle(v), "{v:?}");
+        }
+        // Not contiguous (every other column), and not f32: copied first.
+        let wide = Tensor::from_vec(
+            (0..64).map(|i| ((i * 37) % 23) as f32).collect::<Vec<_>>(),
+            (32, 2),
+            &Device::Cpu,
+        )
+        .unwrap();
+        let column = wide.narrow(1, 0, 1).unwrap().squeeze(1).unwrap();
+        assert!(!column.is_contiguous());
+        let expect = candle(&column.to_vec1::<f32>().unwrap());
+        assert_eq!(s.sample(&column).unwrap(), expect);
+        let half = column.to_dtype(DType::BF16).unwrap();
+        assert_eq!(
+            s.sample(&half).unwrap(),
+            LogitsProcessor::from_sampling(0, Sampling::ArgMax)
+                .sample(&half)
+                .unwrap()
+        );
     }
 
     /// What the fast path does not cover is candle's.
