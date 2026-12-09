@@ -130,6 +130,9 @@ pub struct NativeDecoder {
     gdn_sc: GdnScratch,
     attn_sc: AttnScratch,
     moe_sc: MoeScratch,
+    /// The shared expert's stream beside the routed experts' (`None`
+    /// with `NEURON_MOE_BRANCH=0`).
+    moe_branch: Option<moe::Branch>,
     embed: DeviceTensor,
     embed_row: CudaSlice<f32>,
     mixer_norm: DeviceTensor,
@@ -350,6 +353,7 @@ impl NativeDecoder {
             gdn_sc: GdnScratch::new(&device, &s)?,
             attn_sc: AttnScratch::new(&device, &s, &a)?,
             moe_sc: MoeScratch::new(&device, &s, &m)?,
+            moe_branch: moe::Branch::new(&device)?,
             embed,
             embed_row: device.alloc_zeros::<f32>(s.n_embd)?,
             mixer_norm: gguf.upload_f32("output_hc_norm.weight")?,
@@ -479,6 +483,7 @@ impl NativeDecoder {
             r1,
             r0,
             stream,
+            self.moe_branch.as_ref(),
         )
     }
 

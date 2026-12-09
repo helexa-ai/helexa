@@ -418,6 +418,8 @@ fn run_moe(
     let mut scratch = moe::MoeScratch::new(&cuda, &shapes, &mshapes)?;
     let out = cuda.alloc_zeros::<f32>(shapes.hc * shapes.n_embd)?;
     let stream = cuda.cuda_stream().cu_stream() as *mut std::ffi::c_void;
+    // The shared expert on its own stream, as the decoder runs it.
+    let branch = moe::Branch::new(&cuda)?;
 
     let fault = std::env::var_os("PROBE_FAULT_SKIP_SHARED").is_some();
     let mut worst = 0f64;
@@ -447,6 +449,7 @@ fn run_moe(
             address(&h32)?,
             out.device_ptr(out.stream()).0,
             stream,
+            branch.as_ref(),
         )?;
         cuda.cuda_stream().synchronize()?;
         let input: Vec<f32> = h32.flatten_all()?.to_vec1()?;
