@@ -50,32 +50,273 @@ impl Sampler {
 
     /// The next token from `logits` (the vocabulary's, any float dtype).
     pub fn sample(&mut self, logits: &Tensor) -> Result<u32> {
-        let (k, p, temperature) = match self.sampling {
-            Sampling::ArgMax => {
-                return match with_values(logits, argmax)? {
-                    Some(id) => Ok(id),
-                    None => self.candle.sample(logits),
-                };
+        self.sample_penalised(logits, &[], &Penalties::NONE)
+    }
+
+    /// The next token from `logits` after the repetition, presence and
+    /// frequency penalties of `penalties` over `history`, with the values
+    /// candle's `apply_repeat_penalty` and neuron's sequence penalties
+    /// give. The penalised logits are not built: the few values that
+    /// change are kept beside the logits, which are read in place.
+    pub fn sample_penalised(
+        &mut self,
+        logits: &Tensor,
+        history: &[u32],
+        penalties: &Penalties,
+    ) -> Result<u32> {
+        let mode = match self.sampling {
+            Sampling::ArgMax => Fast::ArgMax,
+            Sampling::TopK { k, temperature } => Fast::Nucleus(k, None, temperature),
+            Sampling::TopKThenTopP { k, p, temperature } => {
+                Fast::Nucleus(k, Some(p as f32), temperature)
             }
-            Sampling::TopK { k, temperature } => (k, None, temperature),
-            Sampling::TopKThenTopP { k, p, temperature } => (k, Some(p as f32), temperature),
-            _ => return self.candle.sample(logits),
+            _ => Fast::None,
         };
-        let drawn = with_values(logits, |values| {
-            if k == 0 || k >= values.len() || temperature <= 0.0 {
-                return None;
-            }
-            nucleus(values, k, p, temperature as f32)
+        let drawn = with_values(logits, |raw| {
+            let swaps = penalties.swaps(raw, history);
+            let view = View { raw, swaps: &swaps };
+            let out = match mode {
+                Fast::ArgMax => view.argmax().map(Draw::Token),
+                Fast::Nucleus(k, p, temperature) if k > 0 && k < raw.len() && temperature > 0.0 => {
+                    view.nucleus(k, p, temperature as f32).map(Draw::Weighted)
+                }
+                _ => None,
+            };
+            Some(out.unwrap_or_else(|| Draw::Candle(view.materialise())))
         })?;
         match drawn {
-            Some((ids, prs)) => {
+            Some(Draw::Token(id)) => Ok(id),
+            Some(Draw::Weighted((ids, prs))) => {
                 let pick = WeightedIndex::new(&prs)
                     .map_err(candle_core::Error::wrap)?
                     .sample(&mut self.rng);
                 Ok(ids[pick] as u32)
             }
+            Some(Draw::Candle(values)) => {
+                let len = values.len();
+                self.candle
+                    .sample(&Tensor::from_vec(values, len, &candle_core::Device::Cpu)?)
+            }
             None => self.candle.sample(logits),
         }
+    }
+}
+
+/// What the configured mode lets this draw itself.
+#[derive(Clone, Copy)]
+enum Fast {
+    ArgMax,
+    Nucleus(usize, Option<f32>, f64),
+    None,
+}
+
+enum Draw {
+    Token(u32),
+    Weighted((Vec<usize>, Vec<f32>)),
+    /// For candle, on the penalised logits.
+    Candle(Vec<f32>),
+}
+
+/// The penalties a draw applies over the tokens so far.
+///
+/// `presence` and `frequency` are OpenAI's: additive on logits,
+/// `logit -= frequency * count + presence` for every token in the whole
+/// sequence so far, not a trailing window; both zero is exactly a no-op.
+/// `repeat` is multiplicative and windowed, as candle applies it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Penalties {
+    /// candle's repetition penalty over the last `repeat_last_n` tokens:
+    /// a positive logit divided by it, a negative one multiplied.
+    pub repeat: f32,
+    pub repeat_last_n: usize,
+    /// Subtracted once from every token that has appeared at all.
+    pub presence: f32,
+    /// Subtracted once per appearance.
+    pub frequency: f32,
+}
+
+impl Penalties {
+    pub const NONE: Penalties = Penalties {
+        repeat: 1.0,
+        repeat_last_n: 0,
+        presence: 0.0,
+        frequency: 0.0,
+    };
+
+    /// `raw` with the penalties applied, as a copy.
+    pub fn penalised(&self, raw: &[f32], history: &[u32]) -> Vec<f32> {
+        View {
+            raw,
+            swaps: &self.swaps(raw, history),
+        }
+        .materialise()
+    }
+
+    /// The penalised values, sorted by index: the repetition penalty on
+    /// the window's distinct tokens first, then the sequence penalties
+    /// on what that left, the order and arithmetic of applying candle's
+    /// `apply_repeat_penalty` and then the sequence penalties to a copy.
+    fn swaps(&self, raw: &[f32], history: &[u32]) -> Vec<(usize, f32)> {
+        let mut swaps: std::collections::BTreeMap<usize, f32> = Default::default();
+        if history.is_empty() {
+            return Vec::new();
+        }
+        if (self.repeat - 1.0).abs() >= f32::EPSILON && self.repeat_last_n > 0 {
+            let start = history.len().saturating_sub(self.repeat_last_n);
+            for &t in &history[start..] {
+                let i = t as usize;
+                if i >= raw.len() || swaps.contains_key(&i) {
+                    continue;
+                }
+                let x = raw[i];
+                let x = if x >= 0.0 {
+                    x / self.repeat
+                } else {
+                    x * self.repeat
+                };
+                swaps.insert(i, x);
+            }
+        }
+        if self.presence != 0.0 || self.frequency != 0.0 {
+            let mut counts: std::collections::HashMap<u32, f32> = Default::default();
+            for &t in history {
+                *counts.entry(t).or_insert(0.0) += 1.0;
+            }
+            for (t, count) in counts {
+                let i = t as usize;
+                if i >= raw.len() {
+                    continue;
+                }
+                let x = swaps.get(&i).copied().unwrap_or(raw[i]);
+                swaps.insert(i, x - (self.frequency * count + self.presence));
+            }
+        }
+        swaps.into_iter().collect()
+    }
+}
+
+/// Logits with a few values replaced, read in index order as runs of
+/// the original slice and the replacements between them.
+struct View<'a> {
+    raw: &'a [f32],
+    /// Sorted by index, each index once and inside `raw`.
+    swaps: &'a [(usize, f32)],
+}
+
+impl View<'_> {
+    /// `f(start, run)` over the whole vocabulary in order.
+    fn runs(&self, mut f: impl FnMut(usize, &[f32])) {
+        let mut at = 0;
+        for (i, x) in self.swaps {
+            if *i > at {
+                f(at, &self.raw[at..*i]);
+            }
+            f(*i, std::slice::from_ref(x));
+            at = i + 1;
+        }
+        if at < self.raw.len() {
+            f(at, &self.raw[at..]);
+        }
+    }
+
+    fn get(&self, i: usize) -> f32 {
+        match self.swaps.binary_search_by_key(&i, |&(j, _)| j) {
+            Ok(s) => self.swaps[s].1,
+            Err(_) => self.raw[i],
+        }
+    }
+
+    fn materialise(&self) -> Vec<f32> {
+        let mut values = self.raw.to_vec();
+        for &(i, x) in self.swaps {
+            values[i] = x;
+        }
+        values
+    }
+
+    /// candle's argmax, which keeps the first value that no later one
+    /// exceeds: the first index of the largest value, NaNs skipped, or
+    /// index 0 when the first value is NaN. `None` when empty.
+    fn argmax(&self) -> Option<u32> {
+        if self.raw.is_empty() {
+            return None;
+        }
+        let mut best = self.get(0);
+        if best.is_nan() {
+            return Some(0);
+        }
+        let mut at = 0;
+        self.runs(|start, run| {
+            // Each run's first maximum, merged in order: a later run
+            // takes over only by exceeding, as candle's scan would.
+            if let Some((x, i)) = run_max(run)
+                && x > best
+            {
+                best = x;
+                at = start + i;
+            }
+        });
+        Some(at as u32)
+    }
+
+    /// The tokens a draw is made from and their weights: the `k` largest
+    /// of `logits / temperature` (largest first; the lower index first
+    /// among equals), weighted by their probability over the whole
+    /// vocabulary, and with top-p `p` applied to those weights as candle
+    /// applies it. `None` when a logit is NaN.
+    fn nucleus(
+        &self,
+        k: usize,
+        p: Option<f32>,
+        temperature: f32,
+    ) -> Option<(Vec<usize>, Vec<f32>)> {
+        let inv_t = 1.0 / temperature;
+        let mut top: Vec<(f32, usize)> = Vec::with_capacity(k + 1);
+        let mut floor = f32::NEG_INFINITY;
+        let mut nan = false;
+        self.runs(|start, run| {
+            for (j, &x) in run.iter().enumerate() {
+                if x.is_nan() {
+                    nan = true;
+                    return;
+                }
+                if top.len() < k || x > floor {
+                    let at = top.partition_point(|&(v, _)| v >= x);
+                    top.insert(at, (x, start + j));
+                    top.truncate(k);
+                    if top.len() == k {
+                        floor = top[k - 1].0;
+                    }
+                }
+            }
+        });
+        if nan {
+            return None;
+        }
+        let max = top[0].0 * inv_t;
+        let mut z = 0f64;
+        self.runs(|_, run| z += denominator(run, inv_t, max));
+        let ids: Vec<usize> = top.iter().map(|&(_, i)| i).collect();
+        let mut prs: Vec<f32> = top
+            .iter()
+            .map(|&(x, _)| ((x * inv_t - max) as f64).exp() / z)
+            .map(|pr| pr as f32)
+            .collect();
+        if let Some(p) = p {
+            let sum: f32 = prs.iter().sum();
+            if p > 0.0 && p < sum {
+                // candle's sample_topp over the k, already in descending order.
+                let mut cumsum = 0.0;
+                for pr in &mut prs {
+                    if cumsum >= p {
+                        *pr = 0.0;
+                    } else {
+                        cumsum += *pr;
+                    }
+                }
+            }
+        }
+        Some((ids, prs))
     }
 }
 
@@ -98,84 +339,26 @@ fn with_values<R>(logits: &Tensor, f: impl FnOnce(&[f32]) -> Option<R>) -> Resul
     Ok(f(&values))
 }
 
-/// candle's argmax over a vector, which keeps the first value that no
-/// later one exceeds: the first index of the largest value, NaNs
-/// skipped, or index 0 when the first value is NaN. `None` for an empty
-/// slice. A lane-wise max over the whole slice, then the first index
+/// The largest non-NaN value of `values` and the first index holding it;
+/// `None` when every value is NaN. A lane-wise max, then the first index
 /// holding it, rather than one dependent compare per value.
-fn argmax(values: &[f32]) -> Option<u32> {
+fn run_max(values: &[f32]) -> Option<(f32, usize)> {
     const LANES: usize = 16;
-    let first = *values.first()?;
-    if first.is_nan() {
-        return Some(0);
-    }
-    let mut lanes = [first; LANES];
+    let mut lanes = [f32::NEG_INFINITY; LANES];
     let (blocks, tail) = values.as_chunks::<LANES>();
     for block in blocks {
         for (m, &x) in lanes.iter_mut().zip(block) {
-            // A NaN compares false and is skipped, as in candle.
+            // A NaN compares false and is skipped.
             *m = if x > *m { x } else { *m };
         }
     }
-    let mut max = first;
+    let mut max = f32::NEG_INFINITY;
     for &x in lanes.iter().chain(tail) {
         if x > max {
             max = x;
         }
     }
-    values.iter().position(|&x| x == max).map(|i| i as u32)
-}
-
-/// The tokens a draw is made from and their weights: the `k` largest of
-/// `logits / temperature` (largest first; the lower index first among
-/// equals), weighted by their probability over the whole vocabulary,
-/// and with top-p `p` applied to those weights as candle applies it.
-/// `None` when a logit is NaN.
-fn nucleus(
-    logits: &[f32],
-    k: usize,
-    p: Option<f32>,
-    temperature: f32,
-) -> Option<(Vec<usize>, Vec<f32>)> {
-    let inv_t = 1.0 / temperature;
-    let mut top: Vec<(f32, usize)> = Vec::with_capacity(k + 1);
-    let mut floor = f32::NEG_INFINITY;
-    for (i, &x) in logits.iter().enumerate() {
-        if x.is_nan() {
-            return None;
-        }
-        if top.len() < k || x > floor {
-            let at = top.partition_point(|&(v, _)| v >= x);
-            top.insert(at, (x, i));
-            top.truncate(k);
-            if top.len() == k {
-                floor = top[k - 1].0;
-            }
-        }
-    }
-    let max = top[0].0 * inv_t;
-    let z = denominator(logits, inv_t, max);
-    let ids: Vec<usize> = top.iter().map(|&(_, i)| i).collect();
-    let mut prs: Vec<f32> = top
-        .iter()
-        .map(|&(x, _)| ((x * inv_t - max) as f64).exp() / z)
-        .map(|pr| pr as f32)
-        .collect();
-    if let Some(p) = p {
-        let sum: f32 = prs.iter().sum();
-        if p > 0.0 && p < sum {
-            // candle's sample_topp over the k, already in descending order.
-            let mut cumsum = 0.0;
-            for pr in &mut prs {
-                if cumsum >= p {
-                    *pr = 0.0;
-                } else {
-                    cumsum += *pr;
-                }
-            }
-        }
-    }
-    Some((ids, prs))
+    values.iter().position(|&x| x == max).map(|i| (max, i))
 }
 
 /// The softmax denominator `sum(exp(x * inv_t - max))`. Lanes of
@@ -247,6 +430,139 @@ fn exp_nonpositive(x: f32) -> f32 {
 mod tests {
     use super::*;
     use candle_core::Device;
+
+    fn nucleus(
+        values: &[f32],
+        k: usize,
+        p: Option<f32>,
+        temperature: f32,
+    ) -> Option<(Vec<usize>, Vec<f32>)> {
+        View {
+            raw: values,
+            swaps: &[],
+        }
+        .nucleus(k, p, temperature)
+    }
+
+    /// The penalised logits the old path built: candle's repetition
+    /// penalty on a copy, then the sequence penalties on another.
+    fn penalised_copy(raw: &[f32], history: &[u32], pen: &Penalties) -> Vec<f32> {
+        let t = Tensor::from_vec(raw.to_vec(), raw.len(), &Device::Cpu).unwrap();
+        let t = if (pen.repeat - 1.0).abs() < f32::EPSILON
+            || pen.repeat_last_n == 0
+            || history.is_empty()
+        {
+            t
+        } else {
+            let start = history.len().saturating_sub(pen.repeat_last_n);
+            candle_transformers::utils::apply_repeat_penalty(&t, pen.repeat, &history[start..])
+                .unwrap()
+        };
+        let mut v = t.to_vec1::<f32>().unwrap();
+        if (pen.presence != 0.0 || pen.frequency != 0.0) && !history.is_empty() {
+            let mut counts: std::collections::HashMap<u32, f32> = Default::default();
+            for &h in history {
+                *counts.entry(h).or_insert(0.0) += 1.0;
+            }
+            for (h, c) in counts {
+                if let Some(x) = v.get_mut(h as usize) {
+                    *x -= pen.frequency * c + pen.presence;
+                }
+            }
+        }
+        v
+    }
+
+    /// Penalties applied as replacements give the logits a copy would,
+    /// bit for bit, and so the same greedy token and the same nucleus.
+    #[test]
+    fn penalties_read_in_place_match_a_penalised_copy() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let pens = [
+            Penalties::NONE,
+            Penalties {
+                repeat: 1.1,
+                repeat_last_n: 64,
+                presence: 0.0,
+                frequency: 0.0,
+            },
+            Penalties {
+                repeat: 1.3,
+                repeat_last_n: 5,
+                presence: 1.5,
+                frequency: 0.25,
+            },
+            Penalties {
+                repeat: 0.8,
+                repeat_last_n: 1000,
+                presence: -0.5,
+                frequency: 0.0,
+            },
+        ];
+        for case in 0..200 {
+            let len = 40 + (next() % 300) as usize;
+            let mut raw: Vec<f32> = (0..len)
+                .map(|_| (next() % 20_000) as f32 / 1000.0 - 10.0)
+                .collect();
+            // The best raw logits are the history's, so penalties decide.
+            let history: Vec<u32> = (0..(next() % 90) as usize)
+                .map(|_| {
+                    if next() % 3 == 0 {
+                        (next() % len as u64) as u32
+                    } else {
+                        (next() % 8) as u32
+                    }
+                })
+                .chain(std::iter::once(len as u32 + 3))
+                .collect();
+            for (i, x) in raw.iter_mut().take(8).enumerate() {
+                *x = 9.0 + i as f32 * 0.1;
+            }
+            if case % 5 == 0 {
+                raw[len / 2] = 9.7;
+            }
+            let pen = pens[case % pens.len()];
+            let copy = penalised_copy(&raw, &history, &pen);
+            let swaps = pen.swaps(&raw, &history);
+            let view = View {
+                raw: &raw,
+                swaps: &swaps,
+            };
+            let materialised = view.materialise();
+            assert_eq!(
+                materialised.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                copy.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "case {case}"
+            );
+            let t = Tensor::from_vec(copy.clone(), len, &Device::Cpu).unwrap();
+            let greedy = LogitsProcessor::from_sampling(0, Sampling::ArgMax)
+                .sample(&t)
+                .unwrap();
+            assert_eq!(view.argmax(), Some(greedy), "case {case}");
+            let t_raw = Tensor::from_vec(raw.clone(), len, &Device::Cpu).unwrap();
+            let mut s = Sampler::from_sampling(0, Sampling::ArgMax);
+            assert_eq!(
+                s.sample_penalised(&t_raw, &history, &pen).unwrap(),
+                greedy,
+                "case {case}"
+            );
+            let (ids, prs) = view.nucleus(12, Some(0.9), 0.7).unwrap();
+            let (want_ids, want_prs) = nucleus(&copy, 12, Some(0.9), 0.7).unwrap();
+            assert_eq!(ids, want_ids, "case {case}");
+            for (a, b) in prs.iter().zip(&want_prs) {
+                assert!(
+                    (a - b).abs() <= 1e-6 * b.max(1e-30),
+                    "case {case}: {a} vs {b}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn exp_matches_libm_over_its_range() {
