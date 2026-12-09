@@ -833,7 +833,13 @@ impl Qwen4ExpForCausalLM {
         native.len = offset + 1;
         let logits = dec.logits()?;
         let vocab = logits.len();
-        Ok(Some(Tensor::from_vec(logits, (1, 1, vocab), &self.device)?))
+        // On the host, where the engine left them: the caller samples
+        // there, so a device tensor would only cross the bus twice more.
+        Ok(Some(Tensor::from_vec(
+            logits,
+            (1, 1, vocab),
+            &candle_core::Device::Cpu,
+        )?))
     }
 
     /// A text prompt chunk on the native prefill (#428). The engine takes
