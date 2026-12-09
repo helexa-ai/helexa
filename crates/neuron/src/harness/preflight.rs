@@ -489,6 +489,7 @@ mod tests {
             sampling: None,
             preserve_thinking: None,
             expert_residency: None,
+            gguf: None,
             max_in_flight: None,
             replicas: None,
         }

@@ -57,6 +57,37 @@ pub mod ple_gguf;
 pub mod qsa;
 pub mod tier_policy;
 
+/// One of the native engine's choices (#433): on when a load gives the
+/// engine a GGUF, decided by the engine rather than asked of the
+/// operator. The variable is an A/B instrument: `1` forces the choice
+/// on and `0` off; unset (or anything else) keeps `default`.
+pub fn engine_choice(var: &str, default: bool) -> bool {
+    choice_from(std::env::var(var).ok().as_deref(), default)
+}
+
+fn choice_from(value: Option<&str>, default: bool) -> bool {
+    match value {
+        Some("1") => true,
+        Some("0") => false,
+        _ => default,
+    }
+}
+
+#[cfg(test)]
+mod engine_choice_tests {
+    use super::choice_from;
+
+    #[test]
+    fn unset_keeps_the_default_and_the_variable_forces_either_way() {
+        assert!(choice_from(None, true));
+        assert!(!choice_from(None, false));
+        assert!(choice_from(Some("1"), false));
+        assert!(!choice_from(Some("0"), true));
+        assert!(choice_from(Some("yes"), true));
+        assert!(!choice_from(Some(""), false));
+    }
+}
+
 /// What a load needs to know beyond the config and the weights.
 ///
 /// Threading these one at a time got the loader signatures to eight

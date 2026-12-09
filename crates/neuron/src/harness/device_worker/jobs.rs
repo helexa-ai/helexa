@@ -19,6 +19,15 @@ use tokio::sync::oneshot;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ArchHandle(pub u64);
 
+/// How a sparse model's routed experts load, decided on the async side.
+#[derive(Debug, Clone, Default)]
+pub struct ExpertLoad {
+    /// Keep the routed experts in host memory (#318).
+    pub on_host: bool,
+    /// The GGUF a native engine serves from (#433): its first shard.
+    pub gguf: Option<PathBuf>,
+}
+
 /// What a dense load hands back: the handle, plus what the arch it
 /// built says about itself.
 ///
@@ -38,6 +47,10 @@ pub struct DenseLoad {
     /// [`crate::harness::candle::ModelArch::supports_kv_snapshot`], as
     /// answered by the model that was actually built.
     pub supports_kv_snapshot: bool,
+    /// [`crate::harness::candle::ModelArch::supports_batched_decode`].
+    pub supports_batched_decode: bool,
+    /// [`crate::harness::candle::ModelArch::prefill_chunk`].
+    pub prefill_chunk: Option<usize>,
     /// [`crate::harness::candle::ModelArch::sequence_cap`]: generation
     /// stops there rather than running past what the model can hold.
     pub sequence_cap: Option<usize>,
@@ -156,8 +169,8 @@ pub enum Job {
         /// Where to cache the quantised weights (#322). Built on the
         /// async side, which is the only side that can see the config.
         isq_cache: Option<crate::harness::isq_cache::IsqCache>,
-        /// Keep the routed experts in host memory (#318).
-        experts_on_host: bool,
+        /// Where the routed experts go and what serves them.
+        experts: ExpertLoad,
         reply: oneshot::Sender<Result<DenseLoad>>,
     },
     /// Remove the model from the slab and drop it. The `Drop` runs on

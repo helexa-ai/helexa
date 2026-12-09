@@ -92,16 +92,20 @@ budget_mb = 2048
 
 [[default_models]]
 # Qwen3.8-Flash-Next is the resident model (#427), replacing the
-# Qwen3.8-27B. One card: the dense path and a VRAM expert tier on device
-# 0, every routed expert in pinned host memory, decode on the native
-# engine's captured graphs. The GGUF and the rest of the setup reach the
-# process as environment from deploy.yml (model_env). It serves one
-# request at a time, and must say so here: the host's max_in_flight is
-# 8, which would hand it to the batched decode engine, and that cannot
-# assemble QSA's indexer cache (it poisoned the model on 2026-12-02).
+# Qwen3.8-27B. Naming its GGUF is what sets it up (#433): the routed
+# experts and dense weights are read from it on Strata's kernels, every
+# expert pinned in host memory (55 GiB; the unit lifts the memlock
+# limit), the VRAM expert tier sized from card 0's free memory, and
+# prompts and decode on the native engine. The GGUF is on the NVMe
+# /models; the HF cache is on spinning disk.
+#
+# It serves one request at a time: its engine holds one sequence, so it
+# is never handed to the batched decode engine. max_in_flight = 1 keeps
+# the rest waiting in the admission queue, under its deadline, rather
+# than admitted and waiting on the model.
 model_id = "Qwen/Qwen3.8-Flash-Next"
 harness = "candle"
 quant = "q4k"
 devices = [0]
-expert_residency = "host"
+gguf = "/models/qwen3.8-flash-next/UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf"
 max_in_flight = 1

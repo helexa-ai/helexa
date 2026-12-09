@@ -250,69 +250,20 @@ jobs:
           #
           # model_env: per-host environment for the resident model,
           # space-separated KEY=VALUE pairs, written to the same drop-in.
-          # beast serves Qwen3.8-Flash-Next (#427): its routed experts and
-          # dense weights come from the UD-IQ4_XS GGUF on the NVMe /models
-          # (the HF cache is on spinning disk), on Strata's kernels, with
-          # every expert pinned in host memory (55 GiB, hence the
-          # unlimited memlock) and decode routed on the device, decode
-          # itself on the native engine's captured graphs. The expert
-          # tier is sized from the card's free memory (#433): prompts
-          # borrow its newest segments for their buffers and prefix-cache
-          # snapshots borrow when they would not fit, so it needs no fixed
-          # size. The fixed 7 GB it had (a 9 GB tier OOMed a 16k prompt
-          # before prompts could borrow) left ~17 GB of card 0 idle, which
-          # cortex read as room and cold-loaded Z-Image into, beside a
-          # model whose prompts need that memory. On a private neuron with
-          # the peer card, sizing from free memory took card 0's tier from
-          # 6.8 to 23.8 GiB: 4k 0.87 -> 0.6 s TTFT, decode ~82 -> 93-108
-          # tok/s, 16k 1.65 -> 1.73 s (one sample each). The 24,576
-          # context is a 16k prompt plus an 8k reply: the longest prompt
-          # measured on this stack so far (QSA keeps it on the engine).
-          # Prompts are read in 8,192-token chunks (#428): a private
-          # neuron peaked at 27.9 GB on Strata's 16k prompt with them and
-          # the 7 GB tier, against 3.8 s for that prompt; a 9 GB tier
-          # peaked at 29.9 GB, too close to the card with the snapshots
-          # service adds.
-          # The native engine is the only path (#430): candle's decoder
-          # layers and the weight copies only they read are released after
-          # load (3 GB of card 0), and the prompt buffers of the two
-          # attention kinds share one allocation (2 GB at 16k). That pays
-          # for 16,384-token chunks, so Strata's 16k prompt is read in one
-          # chunk: 2.48 -> 2.25 s TTFT on a private neuron at a 27.1 GB
-          # peak (27.6 GB before, with 8,192-token chunks). Replies stop at
-          # the engine's 32,768 cells rather than return to candle.
-          # K/V is int8 with a scale per 64 values (#423): Strata's 16k
-          # prompt 3.15 -> 2.67 s on a private neuron, decode unchanged,
-          # 0.5 GB less at peak, and 20/20 on a ledger-retrieval probe at
-          # 16k and 31k tokens, as with FP16 K/V.
+          # beast serves Qwen3.8-Flash-Next (#427), set up by naming its
+          # GGUF in neuron.toml (#433). The 24,576 context is a 16k prompt
+          # plus an 8k reply, the longest prompt measured on this stack.
           # The second 5090 is a peer expert tier: it holds the next
           # ~27 GiB of hot experts and computes their outputs beside the
-          # first card's, which more than doubled decode on a private
-          # neuron (34 -> 82 tok/s short, 31 -> 71 at 4k). The vision tower
-          # (#314, 0.9 GB) is loaded on the first card for each image
-          # prompt: work that crosses cards belongs in the native engine,
-          # not in candle, whose card-to-card copy returned stale image
-          # data here before it was staged through the host.
+          # first card's, which more than doubled decode (34 -> 82 tok/s
+          # short, 31 -> 71 at 4k), keeping 4 GiB free for other work.
           - host: beast.hanzalova.internal
             flavour: blackwell
             load_timeout: 900
             max_prompt_tokens: 24576
-            limit_memlock: infinity
             model_env: >-
-              NEURON_STRATA_EXPERT_GGUF=/models/qwen3.8-flash-next/UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf
-              NEURON_EXPERT_PROFILE=/models/qwen3.8-flash-next/expert-profile.bin
-              NEURON_EXPERT_DEVICE_ROUTING=1
-              NEURON_NATIVE_DECODE=1
-              NEURON_NATIVE_PREFILL=1
-              NEURON_NATIVE_PREFILL_IMAGES=1
               NEURON_EXPERT_PEER_DEVICE=1
               NEURON_EXPERT_PEER_RESERVE_MB=4096
-              NEURON_STRATA_DENSE=1
-              STRATA_EXP_MODE=8
-              NEURON_PREFILL_CHUNK_TOKENS=16384
-              NEURON_NATIVE_ONLY=1
-              NEURON_KV_INT8=1
-              NEURON_CUDA_EVENT_TRACKING=0
           # benjy: the everyday class (Qwen3-8B) plus the cold-swap
           # targets that take turns with it -- Z-Image and ACE-Step music.
           - host: benjy.hanzalova.internal

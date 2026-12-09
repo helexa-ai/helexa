@@ -52,7 +52,7 @@ use tokio::sync::oneshot;
 #[cfg(feature = "cuda")]
 pub use jobs::TpHandle;
 pub use jobs::{
-    ArchHandle, AudioHandle, DecisionHandle, DenseLoad, ImageHandle, Job, KvSnapshotId,
+    ArchHandle, AudioHandle, DecisionHandle, DenseLoad, ExpertLoad, ImageHandle, Job, KvSnapshotId,
 };
 
 /// Errors returned by `DeviceWorkerHandle` submit methods.
@@ -92,6 +92,10 @@ pub struct DeviceWorkerHandle {
     /// `shutdown()` doesn't double-join. The mutex is uncontended in
     /// practice: only one caller ever takes the handle.
     join: std::sync::Mutex<Option<JoinHandle<()>>>,
+    /// Prompt tokens per forward for models that prefer their own
+    /// ([`DenseLoad::prefill_chunk`]), so the async side can chunk a
+    /// prompt the way the model wants without asking the worker.
+    prefill_chunks: std::sync::Mutex<std::collections::HashMap<ArchHandle, usize>>,
 }
 
 impl DeviceWorkerHandle {
@@ -116,6 +120,7 @@ impl DeviceWorkerHandle {
             tx,
             poisoned,
             join: std::sync::Mutex::new(Some(join)),
+            prefill_chunks: Default::default(),
         }))
     }
 
@@ -225,7 +230,7 @@ impl DeviceWorkerHandle {
         model_id: String,
         quant: Option<candle_core::quantized::GgmlDType>,
         isq_cache: Option<crate::harness::isq_cache::IsqCache>,
-        experts_on_host: bool,
+        experts: ExpertLoad,
     ) -> Result<DenseLoad, WorkerError> {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(WorkerError::Poisoned {
@@ -240,18 +245,40 @@ impl DeviceWorkerHandle {
                 model_id,
                 quant,
                 isq_cache,
-                experts_on_host,
+                experts,
                 reply: reply_tx,
             })
             .map_err(|_| WorkerError::Gone {
                 device_index: self.device_index,
             })?;
-        match reply_rx.await {
-            Ok(result) => result.map_err(WorkerError::from),
-            Err(_) => Err(WorkerError::Gone {
-                device_index: self.device_index,
-            }),
+        let load = match reply_rx.await {
+            Ok(result) => result.map_err(WorkerError::from)?,
+            Err(_) => {
+                return Err(WorkerError::Gone {
+                    device_index: self.device_index,
+                });
+            }
+        };
+        if let Some(chunk) = load.prefill_chunk.filter(|&c| c > 0) {
+            self.chunks().insert(load.handle, chunk);
         }
+        Ok(load)
+    }
+
+    fn chunks(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<ArchHandle, usize>> {
+        // A panic while holding this lock leaves a valid map behind.
+        self.prefill_chunks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Prompt tokens per forward for the model at `handle`: its own
+    /// preference, else [`crate::harness::candle::prefill_chunk_tokens`].
+    pub fn prefill_chunk(&self, handle: ArchHandle) -> usize {
+        self.chunks()
+            .get(&handle)
+            .copied()
+            .unwrap_or_else(crate::harness::candle::prefill_chunk_tokens)
     }
 
     /// Load a Z-Image diffusers pipeline (#198) on the worker thread.
@@ -499,6 +526,7 @@ impl DeviceWorkerHandle {
     /// Returns `Ok(())` even if the handle wasn't in the slab — Drop
     /// is idempotent. Reports `Gone` if the worker isn't running.
     pub async fn drop_arch(&self, handle: ArchHandle) -> Result<(), WorkerError> {
+        self.chunks().remove(&handle);
         // Poisoning doesn't block DropArch — even on a poisoned
         // context we want callers to unblock and proceed with the
         // unload bookkeeping. The dispatch handler under poison just
@@ -1625,7 +1653,7 @@ mod tests {
                 "qwen3_next-tiny".into(),
                 None,
                 None,
-                false,
+                Default::default(),
             )
             .await
             .expect("load tiny fixture")

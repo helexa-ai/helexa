@@ -53,6 +53,11 @@ use tracing::Instrument;
 /// In-process candle harness. Owns the loaded model registry.
 pub struct CandleHarness {
     models: Arc<RwLock<HashMap<String, LoadedHandle>>>,
+    /// The GGUF each of this host's `[[default_models]]` names (#433),
+    /// for loads that name none: a cortex cold load carries no path,
+    /// since where a model's files are on this machine is the host's to
+    /// say. Set once at startup.
+    host_ggufs: std::sync::OnceLock<HashMap<String, String>>,
     /// One gate per model id, held for the whole of that model's load
     /// (#255).
     ///
@@ -416,15 +421,14 @@ impl LoadedHandle {
 ///
 /// The spec decides when it says. When it does not — a cortex cold load
 /// leaves it unset, since residency is the host's call — a qwen4_exp
-/// model on a host configured with native GGUF experts
-/// (`NEURON_STRATA_EXPERT_GGUF`) is host-resident: that host serves it
-/// no other way, and 241 GB of experts fit no card.
-fn experts_on_host(spec: &ModelSpec, config_path: &std::path::Path) -> bool {
+/// model with a GGUF for the native engine (#433) is host-resident: that
+/// engine serves it no other way, and 241 GB of experts fit no card.
+fn experts_on_host(spec: &ModelSpec, config_path: &std::path::Path, engine_gguf: bool) -> bool {
     match spec.expert_residency {
         Some(cortex_core::harness::ExpertResidency::Host) => true,
         Some(cortex_core::harness::ExpertResidency::Device) => false,
         None => {
-            std::env::var_os("NEURON_STRATA_EXPERT_GGUF").is_some()
+            engine_gguf
                 && std::fs::read_to_string(config_path)
                     .ok()
                     .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
@@ -1309,6 +1313,16 @@ impl ModelArch {
         matches!(self, ModelArch::Qwen3_5Dense(_) | ModelArch::Qwen4Exp(_))
     }
 
+    /// Whether the lockstep batched decode engine (#98) can run this
+    /// arch: only qwen3_5 implements [`Self::forward_batch_decode`].
+    /// Separate from prefix snapshots, which qwen4_exp has and batching
+    /// it does not: a batch cannot assemble QSA's indexer cache, and its
+    /// native engine decodes one sequence (#433). A model that cannot
+    /// batch serves one request at a time whatever `max_in_flight` says.
+    pub fn supports_batched_decode(&self) -> bool {
+        matches!(self, ModelArch::Qwen3_5Dense(_))
+    }
+
     /// The longest sequence, prompt and reply together, the model can
     /// carry, where it has a hard one: a qwen4_exp model whose native
     /// engine is its only path (#430). `None` is unbounded here; the
@@ -1316,6 +1330,15 @@ impl ModelArch {
     pub fn sequence_cap(&self) -> Option<usize> {
         match self {
             ModelArch::Qwen4Exp(m) => m.sequence_cap(),
+            _ => None,
+        }
+    }
+
+    /// Prompt tokens per forward when the model has its own preference
+    /// over [`prefill_chunk_tokens`]; `None` takes the serving default.
+    pub fn prefill_chunk(&self) -> Option<usize> {
+        match self {
+            ModelArch::Qwen4Exp(m) => m.prefill_chunk(),
             _ => None,
         }
     }
@@ -1379,7 +1402,7 @@ impl ModelArch {
     /// caller extracts one logits row per batch row (no
     /// `squeeze_to_vocab`, which would collapse the batch dim). Only
     /// the qwen3_5 arch batches; the engine only forms batches where
-    /// [`Self::supports_kv_snapshot`] holds, so other archs erroring
+    /// [`Self::supports_batched_decode`] holds, so other archs erroring
     /// here is defence in depth.
     pub fn forward_batch_decode(
         &mut self,
@@ -2519,7 +2542,7 @@ pub(crate) async fn chunked_prefill_via_worker(
             "chunked_prefill_via_worker: start_offset {start_offset} leaves no tokens of {prompt_len} to prefill"
         );
     }
-    let chunk_size = prefill_chunk_tokens();
+    let chunk_size = worker.prefill_chunk(handle);
     let mut offset = start_offset;
     let mut last_logits: Option<Vec<f32>> = None;
     let total_chunks = (prompt_len - start_offset).div_ceil(chunk_size);
@@ -2669,6 +2692,7 @@ impl CandleHarness {
         let (recovery_tx, recovery_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let this = Arc::new(Self {
             models: Arc::new(RwLock::new(HashMap::new())),
+            host_ggufs: std::sync::OnceLock::new(),
             loading: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             sources,
             default_source,
@@ -2697,6 +2721,33 @@ impl CandleHarness {
             tokio::spawn(vram_cache_refresh_loop(Arc::downgrade(&this)));
         }
         this
+    }
+
+    /// Records the GGUF each `[[default_models]]` entry names (#433), so
+    /// a load of the same model that names none (a cortex cold load)
+    /// finds it. Later calls are ignored.
+    pub fn set_host_ggufs(&self, default_models: &[ModelSpec]) {
+        let map = default_models
+            .iter()
+            .filter_map(|m| Some((m.model_id.clone(), m.gguf.clone()?)))
+            .collect();
+        let _ = self.host_ggufs.set(map);
+    }
+
+    /// The GGUF a native engine serves `spec` from (#433), if any:
+    /// `NEURON_STRATA_EXPERT_GGUF` first (an A/B instrument), then the
+    /// spec's own, then this host's `[[default_models]]` entry for the
+    /// model.
+    fn engine_gguf(&self, spec: &ModelSpec) -> Option<PathBuf> {
+        std::env::var_os("NEURON_STRATA_EXPERT_GGUF")
+            .map(PathBuf::from)
+            .or_else(|| spec.gguf.as_ref().map(PathBuf::from))
+            .or_else(|| {
+                self.host_ggufs
+                    .get()?
+                    .get(&spec.model_id)
+                    .map(PathBuf::from)
+            })
     }
 
     /// Scheme to substitute for bare `org/name` model ids. Mirrors the
@@ -4319,6 +4370,7 @@ impl Harness for CandleHarness {
             snapshot_capable,
             context_profile,
             sequence_cap,
+            batchable,
         ) = if let Some(w) = &worker {
             // CUDA path: resolve, then load in the worker.
             if self.quant_selects_a_gguf(spec, &source_id).await? {
@@ -4341,6 +4393,7 @@ impl Harness for CandleHarness {
                     false,
                     None,
                     None,
+                    false,
                 )
             } else {
                 let (config_path, tokenizer_path, safetensors_paths) =
@@ -4366,7 +4419,8 @@ impl Harness for CandleHarness {
                     spec.quant.as_deref(),
                     &safetensors_paths,
                 );
-                let experts_on_host = experts_on_host(spec, &config_path);
+                let engine_gguf = self.engine_gguf(spec);
+                let experts_on_host = experts_on_host(spec, &config_path, engine_gguf.is_some());
                 experts_on_host_resolved = experts_on_host;
                 if experts_on_host {
                     tracing::info!(
@@ -4382,7 +4436,10 @@ impl Harness for CandleHarness {
                         spec.model_id.clone(),
                         isq,
                         isq_cache,
-                        experts_on_host,
+                        super::device_worker::ExpertLoad {
+                            on_host: experts_on_host,
+                            gguf: engine_gguf,
+                        },
                     )
                     .await
                     .map_err(|e| anyhow::anyhow!("worker load_dense: {e:#}"))?;
@@ -4399,6 +4456,7 @@ impl Harness for CandleHarness {
                     load.supports_kv_snapshot,
                     context_profile,
                     load.sequence_cap,
+                    load.supports_batched_decode,
                 )
             }
         } else {
@@ -4409,6 +4467,7 @@ impl Harness for CandleHarness {
                 self.load_arch_dense(spec, &source_id, &device).await?
             };
             let snapshot_capable = arch.supports_kv_snapshot();
+            let batchable = arch.supports_batched_decode();
             let sequence_cap = arch.sequence_cap();
             // CPU Qwen3.6 isn't a supported deployment target — the
             // 27B doesn't fit any reasonable CPU memory budget — so
@@ -4423,6 +4482,7 @@ impl Harness for CandleHarness {
                 snapshot_capable,
                 None,
                 sequence_cap,
+                batchable,
             )
         };
 
@@ -4486,6 +4546,7 @@ impl Harness for CandleHarness {
         let engine = match (&worker, arch_handle) {
             (Some(w), Some(h))
                 if snapshot_capable
+                    && batchable
                     && effective_max_in_flight > 1
                     && super::engine::batching_enabled() =>
             {
@@ -8060,7 +8121,7 @@ async fn prefill_with_cut_via_worker(
     reused: usize,
     cut: usize,
 ) -> Result<(Vec<f32>, Option<Vec<u32>>)> {
-    if prefix_cache.is_some() && prompt_tokens.len() - reused <= prefill_chunk_tokens() {
+    if prefix_cache.is_some() && prompt_tokens.len() - reused <= worker.prefill_chunk(handle) {
         let one_pass = worker
             .forward_logits_cut(handle, prompt_tokens[reused..].to_vec(), reused, cut)
             .await

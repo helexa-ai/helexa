@@ -32,6 +32,7 @@ async fn test_load_default_models_skips_unknown_harness() {
             sampling: None,
             preserve_thinking: None,
             expert_residency: None,
+            gguf: None,
             max_in_flight: None,
             replicas: None,
         },
@@ -44,6 +45,7 @@ async fn test_load_default_models_skips_unknown_harness() {
             sampling: None,
             preserve_thinking: None,
             expert_residency: None,
+            gguf: None,
             max_in_flight: None,
             replicas: None,
         },
@@ -108,6 +110,7 @@ async fn test_load_default_models_skipped_on_driver_mismatch() {
         sampling: None,
         preserve_thinking: None,
         expert_residency: None,
+        gguf: None,
         max_in_flight: None,
         replicas: None,
     }];
@@ -214,6 +217,7 @@ fn qwen_spec() -> ModelSpec {
         sampling: None,
         preserve_thinking: None,
         expert_residency: None,
+        gguf: None,
         max_in_flight: None,
         replicas: None,
     }

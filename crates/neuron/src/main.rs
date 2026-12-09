@@ -207,6 +207,9 @@ async fn daemon(args: Args) -> Result<()> {
     let registry = HarnessRegistry::from_configs(&cfg.harnesses, &bind_url, &cfg.harness);
     discovery_result.harnesses = registry.names();
     let candle = registry.candle();
+    if let Some(candle) = &candle {
+        candle.set_host_ggufs(&cfg.default_models);
+    }
     // A second handle for the shutdown future: it must close admission
     // before the drain begins, and `candle` is moved into NeuronState.
     let shutdown_candle = candle.clone();
