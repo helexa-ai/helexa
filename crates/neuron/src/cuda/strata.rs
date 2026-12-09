@@ -807,6 +807,13 @@ kernels! {
         out: *mut u16,
         stream: *mut c_void,
     ) -> i32;
+    pub fn neuron_prefill_dequant_f16(
+        ggml_type: i32,
+        src: *const c_void,
+        n: i64,
+        out: *mut u16,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn neuron_prefill_to_f16(x: *const f32, y: *mut u16, n: i64, stream: *mut c_void) -> i32;
     pub fn neuron_prefill_to_bf16(x: *const f32, y: *mut u16, n: i64, stream: *mut c_void) -> i32;
     pub fn neuron_prefill_swiglu_pair(

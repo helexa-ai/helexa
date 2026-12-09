@@ -347,19 +347,29 @@ impl ChunkHc {
     }
 }
 
-/// FP16 copy of a Q8_0 projection, for one GEMM at a time.
-pub(super) fn dequant_q8_0(src: u64, values: usize, dst: u64, stream: *mut c_void) -> Result<()> {
-    // SAFETY: `src` holds `values` Q8_0 values and `dst` room for as many
-    // halves; queued on `stream` after whatever read `dst` last.
-    check(
-        unsafe {
-            ffi::neuron_prefill_dequant_q8_0_f16(
-                src as *const c_void,
-                values as i64,
-                dst as *mut u16,
-                stream,
-            )
-        },
-        "projection dequant",
-    )
+/// FP16 copy of a projection, for one GEMM at a time: Q8_0 (Flash-Next)
+/// or any type Strata's i-quant kernels read (Qwen4-35B-A3B's Q5_K).
+pub(super) fn dequant_f16(
+    w: &DeviceTensor,
+    values: usize,
+    dst: u64,
+    stream: *mut c_void,
+) -> Result<()> {
+    // SAFETY: `w` holds `values` values of its type and `dst` room for as
+    // many halves; queued on `stream` after whatever read `dst` last.
+    let status = unsafe {
+        ffi::neuron_prefill_dequant_f16(
+            w.ggml_type as i32,
+            w.address() as *const c_void,
+            values as i64,
+            dst as *mut u16,
+            stream,
+        )
+    };
+    ensure!(
+        status != 2,
+        "no FP16 dequant for a projection of type {} ({values} values)",
+        w.ggml_type
+    );
+    check(status, "projection dequant")
 }

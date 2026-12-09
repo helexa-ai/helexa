@@ -18,7 +18,7 @@ use candle_core::CudaDevice;
 use candle_core::cuda_backend::cudarc::driver::CudaSlice;
 
 use super::gdn::{GdnShapes, GdnState, GdnWeights};
-use super::prefill_hc::{ChunkHc, HcWeights, dequant_q8_0};
+use super::prefill_hc::{ChunkHc, HcWeights, dequant_f16};
 use super::prefill_moe::{Elem, check, gemm, gemm_ld};
 use super::scratch::{Buf, Carve, DevAddr};
 use crate::cuda::strata as ffi;
@@ -106,7 +106,7 @@ impl PrefillGdn {
         hc.read(device, w.hc(), s, r, t)?;
 
         // ---- the projections in
-        dequant_q8_0(w.qkv.address(), n * c, wq, stream)?;
+        dequant_f16(&w.qkv, n * c, wq, stream)?;
         gemm(
             device,
             Elem::F16,
@@ -117,7 +117,7 @@ impl PrefillGdn {
             c,
             n,
         )?;
-        dequant_q8_0(w.gate.address(), n * v, wq, stream)?;
+        dequant_f16(&w.gate, n * v, wq, stream)?;
         gemm(
             device,
             Elem::F16,
@@ -243,7 +243,7 @@ impl PrefillGdn {
         }
 
         // ---- out, and the hyper-connection write
-        dequant_q8_0(w.out.address(), v * n, wq, stream)?;
+        dequant_f16(&w.out, v * n, wq, stream)?;
         gemm(device, Elem::F16, address(&self.y16), wq, hc.bo(), t, n, v)?;
         hc.write(device, s, r, t, next_norm)
     }

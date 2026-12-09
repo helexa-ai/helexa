@@ -29,7 +29,7 @@ use candle_core::cuda_backend::cudarc::driver::CudaSlice;
 
 use super::attn::{AttnCache, AttnShapes, AttnWeights, INDEX_HEADS};
 use super::gdn::GdnShapes;
-use super::prefill_hc::{ChunkHc, HcWeights, dequant_q8_0};
+use super::prefill_hc::{ChunkHc, HcWeights, dequant_f16};
 use super::prefill_moe::{Elem, check, gemm};
 use super::scratch::{Buf, Carve, DevAddr};
 use crate::cuda::strata as ffi;
@@ -192,7 +192,7 @@ impl PrefillQsa {
         hc.read(device, w.hc(), s, r, t)?;
 
         // ---- the projections in
-        dequant_q8_0(w.k.address(), n * kvw, wq, stream)?;
+        dequant_f16(&w.k, n * kvw, wq, stream)?;
         gemm(
             device,
             Elem::F16,
@@ -203,7 +203,7 @@ impl PrefillQsa {
             kvw,
             n,
         )?;
-        dequant_q8_0(w.v.address(), n * kvw, wq, stream)?;
+        dequant_f16(&w.v, n * kvw, wq, stream)?;
         gemm(
             device,
             Elem::F16,
@@ -214,7 +214,7 @@ impl PrefillQsa {
             kvw,
             n,
         )?;
-        dequant_q8_0(w.q.address(), n * 2 * qw, wq, stream)?;
+        dequant_f16(&w.q, n * 2 * qw, wq, stream)?;
         gemm(
             device,
             Elem::F16,
@@ -403,7 +403,7 @@ impl PrefillQsa {
         }
 
         // ---- out, and the hyper-connection write
-        dequant_q8_0(w.o.address(), qw * n, wq, stream)?;
+        dequant_f16(&w.o, qw * n, wq, stream)?;
         gemm(
             device,
             Elem::F16,

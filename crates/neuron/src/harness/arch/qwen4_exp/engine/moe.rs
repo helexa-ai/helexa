@@ -72,10 +72,12 @@ impl MoeWeights {
             Ok(w)
         };
         let wide = s.hc * s.n_embd;
+        let (hc_down, hc_up) =
+            gdn::hc_projections(gguf, &name("hc_ffn_down.weight"), &name("hc_ffn_up.weight"))?;
         let w = Self {
             hc_norm: gguf.upload_f32(&name("hc_ffn_norm.weight"))?,
-            hc_down: gdn::hc_projection(gguf, &name("hc_ffn_down.weight"))?,
-            hc_up: gdn::hc_projection(gguf, &name("hc_ffn_up.weight"))?,
+            hc_down,
+            hc_up,
             hc_inject: gguf.upload_bf16(&name("hc_ffn_inject.weight"))?,
             router: gguf.upload_bf16(&name("ffn_gate_inp.weight"))?,
             shared_gate: projection("ffn_gate_shexp.weight", s.n_embd, m.n_ff)?,
