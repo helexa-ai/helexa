@@ -29,7 +29,7 @@ use candle_core::cuda_backend::cudarc::driver::CudaSlice;
 
 use super::attn::{AttnCache, AttnShapes, AttnWeights, INDEX_HEADS};
 use super::gdn::GdnShapes;
-use super::prefill_hc::{ChunkHc, HcWeights, dequant_q8_0};
+use super::prefill_hc::{ChunkHc, HcWeights, dequant_f16};
 use super::prefill_moe::{Elem, check, gemm};
 use super::scratch::{Buf, Carve, DevAddr};
 use crate::cuda::strata as ffi;
@@ -39,9 +39,6 @@ fn address(buf: &impl DevAddr) -> u64 {
 }
 
 /// The geometry Strata's prompt attention is built for.
-const HEADS: usize = 24;
-const KV_HEADS: usize = 2;
-const HEAD_DIM: usize = 256;
 const N_ROT: usize = 64;
 const INDEX_DIM: usize = 128;
 /// Queries per selection launch (upstream's batch).
@@ -94,11 +91,21 @@ impl PrefillQsa {
         cap: usize,
         shared: &mut Carve,
     ) -> Result<Self> {
+        let built = ffi::current_geometry().dims();
         ensure!(
             (a.heads, a.kv_heads, a.head_dim, a.n_rot, a.index_dim)
-                == (HEADS, KV_HEADS, HEAD_DIM, N_ROT, INDEX_DIM),
-            "the prompt attention is built for {HEADS}/{KV_HEADS} heads of {HEAD_DIM} \
-             ({N_ROT} rotated), indexer keys of {INDEX_DIM}; this model has {a:?}"
+                == (
+                    built.heads,
+                    built.kv_heads,
+                    built.head_dim,
+                    N_ROT,
+                    INDEX_DIM
+                ),
+            "the prompt attention in use is built for {}/{} heads of {} \
+             ({N_ROT} rotated), indexer keys of {INDEX_DIM}; this model has {a:?}",
+            built.heads,
+            built.kv_heads,
+            built.head_dim
         );
         let n = s.n_embd;
         let (qw, kvw) = (a.q_width(), a.kv_width());
@@ -185,7 +192,7 @@ impl PrefillQsa {
         hc.read(device, w.hc(), s, r, t)?;
 
         // ---- the projections in
-        dequant_q8_0(w.k.address(), n * kvw, wq, stream)?;
+        dequant_f16(&w.k, n * kvw, wq, stream)?;
         gemm(
             device,
             Elem::F16,
@@ -196,7 +203,7 @@ impl PrefillQsa {
             kvw,
             n,
         )?;
-        dequant_q8_0(w.v.address(), n * kvw, wq, stream)?;
+        dequant_f16(&w.v, n * kvw, wq, stream)?;
         gemm(
             device,
             Elem::F16,
@@ -207,7 +214,7 @@ impl PrefillQsa {
             kvw,
             n,
         )?;
-        dequant_q8_0(w.q.address(), n * 2 * qw, wq, stream)?;
+        dequant_f16(&w.q, n * 2 * qw, wq, stream)?;
         gemm(
             device,
             Elem::F16,
@@ -396,7 +403,7 @@ impl PrefillQsa {
         }
 
         // ---- out, and the hyper-connection write
-        dequant_q8_0(w.o.address(), qw * n, wq, stream)?;
+        dequant_f16(&w.o, qw * n, wq, stream)?;
         gemm(
             device,
             Elem::F16,

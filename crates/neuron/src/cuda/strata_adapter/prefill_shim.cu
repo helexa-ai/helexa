@@ -17,6 +17,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -353,6 +354,16 @@ int neuron_prefill_dequant_q8_0_f16(const void* blocks, int64_t n, uint16_t* out
         dequant_q8_0_f16_kernel<<<(unsigned) grid, 256, 0, (cudaStream_t) stream>>>(
             static_cast<const uint8_t*>(blocks), reinterpret_cast<__half*>(out), n);
     });
+}
+
+/// `n` values of a projection stored as `ggml_type` to FP16 for the
+/// prompt GEMMs: Q8_0 on the kernel above, any other type the
+/// i-quant kernels read on theirs (whole 256-value superblocks).
+/// Returns 2 for a type or size neither takes.
+int neuron_prefill_dequant_f16(int ggml_type, const void* src, int64_t n, uint16_t* out, void* stream) {
+    if (ggml_type == 8) return neuron_prefill_dequant_q8_0_f16(src, n, out, stream);
+    if (!k::iq_supported(ggml_type) || n % 256 != 0) return 2;
+    return guarded([&] { k::iq_dequant_f16(ggml_type, src, n, out, stream); });
 }
 
 /// `n` floats to FP16 (saturated).

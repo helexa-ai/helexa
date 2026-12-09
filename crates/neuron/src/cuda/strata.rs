@@ -20,7 +20,98 @@ pub struct NeuronKv {
     pub vs: *mut u16,
 }
 
-unsafe extern "C" {
+pub use crate::harness::arch::qwen4_exp::config::Geometry;
+
+/// The kernel set for a shape.
+pub fn kernels(geometry: Geometry) -> &'static Kernels {
+    match geometry {
+        Geometry::FlashNext => &FLASH_NEXT,
+        Geometry::Q4Lite => &Q4_LITE,
+    }
+}
+
+thread_local! {
+    static CURRENT: std::cell::Cell<Geometry> = const { std::cell::Cell::new(Geometry::FlashNext) };
+}
+
+/// The geometry this thread's kernel calls go to.
+pub fn current_geometry() -> Geometry {
+    CURRENT.with(|c| c.get())
+}
+
+/// Sends this thread's kernel calls to `geometry`'s set until the
+/// returned guard drops, when the previous choice comes back. A model
+/// enters its own geometry at every entry point that reaches a kernel.
+#[must_use = "the geometry reverts when the guard drops"]
+pub fn enter(geometry: Geometry) -> GeometryScope {
+    GeometryScope(CURRENT.with(|c| c.replace(geometry)))
+}
+
+/// See [`enter`].
+pub struct GeometryScope(Geometry);
+
+impl Drop for GeometryScope {
+    fn drop(&mut self) {
+        CURRENT.with(|c| c.set(self.0));
+    }
+}
+
+/// Declares every kernel entry point once and generates: the two
+/// extern blocks (the second set's symbols carry `build.rs`'s `q4l_`
+/// prefix), a table of function pointers per geometry, and a function
+/// of each name that calls the current geometry's entry.
+macro_rules! kernels {
+    ($(
+        $(#[$meta:meta])*
+        pub fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;
+    )*) => {
+        // The C signatures, whatever their length.
+        #[allow(clippy::too_many_arguments)]
+        mod flash_next_ffi {
+            #[allow(unused_imports)]
+            use super::*;
+            unsafe extern "C" {
+                $(pub fn $name($($arg: $ty),*) $(-> $ret)?;)*
+            }
+        }
+        // The C signatures, whatever their length.
+        #[allow(clippy::too_many_arguments)]
+        mod q4_lite_ffi {
+            #[allow(unused_imports)]
+            use super::*;
+            unsafe extern "C" {
+                $(
+                    #[link_name = concat!("q4l_", stringify!($name))]
+                    pub fn $name($($arg: $ty),*) $(-> $ret)?;
+                )*
+            }
+        }
+        /// One geometry's kernel entry points.
+        pub struct Kernels {
+            $(pub $name: unsafe extern "C" fn($($ty),*) $(-> $ret)?,)*
+        }
+        /// Flash-Next's kernels.
+        pub static FLASH_NEXT: Kernels = Kernels { $($name: flash_next_ffi::$name,)* };
+        /// Qwen4-35B-A3B's kernels.
+        pub static Q4_LITE: Kernels = Kernels { $($name: q4_lite_ffi::$name,)* };
+        $(
+            $(#[$meta])*
+            ///
+            /// # Safety
+            /// As the kernel entry point it forwards to, in the current
+            /// geometry's set ([`enter`]).
+            #[inline]
+            // The C signature's arguments, however many.
+            #[allow(clippy::too_many_arguments)]
+            pub unsafe fn $name($($arg: $ty),*) $(-> $ret)? {
+                // SAFETY: the caller's obligations are the entry point's.
+                unsafe { (kernels(current_geometry()).$name)($($arg),*) }
+            }
+        )*
+    };
+}
+
+kernels! {
     /// Parity of two real experts against a CPU recomputation. Returns 0
     /// on success.
     #[allow(clippy::too_many_arguments)]
@@ -355,10 +446,12 @@ unsafe extern "C" {
         n_out: i64,
         stream: *mut c_void,
     ) -> i32;
-    pub fn neuron_router_top10(
+    pub fn neuron_router_topk(
         logits: *const f32,
         ids: *mut i32,
         weights: *mut f32,
+        n_expert: i32,
+        k: i32,
         stream: *mut c_void,
     ) -> i32;
     pub fn neuron_moe_combine(
@@ -710,6 +803,13 @@ unsafe extern "C" {
     ) -> i32;
     pub fn neuron_prefill_dequant_q8_0_f16(
         blocks: *const c_void,
+        n: i64,
+        out: *mut u16,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn neuron_prefill_dequant_f16(
+        ggml_type: i32,
+        src: *const c_void,
         n: i64,
         out: *mut u16,
         stream: *mut c_void,

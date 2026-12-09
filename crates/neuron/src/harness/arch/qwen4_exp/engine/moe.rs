@@ -72,10 +72,12 @@ impl MoeWeights {
             Ok(w)
         };
         let wide = s.hc * s.n_embd;
+        let (hc_down, hc_up) =
+            gdn::hc_projections(gguf, &name("hc_ffn_down.weight"), &name("hc_ffn_up.weight"))?;
         let w = Self {
             hc_norm: gguf.upload_f32(&name("hc_ffn_norm.weight"))?,
-            hc_down: gdn::hc_projection(gguf, &name("hc_ffn_down.weight"))?,
-            hc_up: gdn::hc_projection(gguf, &name("hc_ffn_up.weight"))?,
+            hc_down,
+            hc_up,
             hc_inject: gguf.upload_bf16(&name("hc_ffn_inject.weight"))?,
             router: gguf.upload_bf16(&name("ffn_gate_inp.weight"))?,
             shared_gate: projection("ffn_gate_shexp.weight", s.n_embd, m.n_ff)?,
@@ -228,13 +230,15 @@ pub fn forward(
             "router",
         )?;
         check(
-            ffi::neuron_router_top10(
+            ffi::neuron_router_topk(
                 address(&sc.logits) as *const f32,
                 address(&sc.ids) as *mut i32,
                 address(&sc.weights) as *mut f32,
+                m.experts as i32,
+                m.k as i32,
                 stream,
             ),
-            "router top-10",
+            "router top-k",
         )?;
     }
     experts.launch_routed(
@@ -331,8 +335,10 @@ pub fn shapes(cfg: &super::super::config::TextConfig) -> Result<MoeShapes> {
         n_ff: cfg.moe_intermediate_size,
     };
     ensure!(
-        m.experts == 512 && m.k == 10,
-        "the native router is built for 512 experts, top 10"
+        matches!((m.experts, m.k), (512, 10) | (256, 8)),
+        "the native router has kernels for 512 experts top 10 and 256 top 8, not {} top {}",
+        m.experts,
+        m.k
     );
     ensure!(
         cfg.shared_expert_intermediate_size == m.n_ff,

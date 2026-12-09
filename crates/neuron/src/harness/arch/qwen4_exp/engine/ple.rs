@@ -25,7 +25,7 @@ use candle_core::{CudaDevice, DType, Tensor};
 
 use super::attn::{mmvq, quantize};
 use super::gdn::{GdnShapes, check};
-use super::prefill_hc::dequant_q8_0;
+use super::prefill_hc::dequant_f16;
 use super::prefill_moe::{Elem, gemm};
 use super::weights::{DeviceTensor, GGML_Q8_0, Gguf};
 use crate::cuda::strata as ffi;
@@ -109,12 +109,10 @@ impl PleNative {
         let device = gguf.device().clone();
         let (n_embd, wide) = (s.n_embd, s.n_embd * s.hc);
         let name = |t: &str| format!("blk.{layer}.ple_{t}.weight");
-        let row_bytes = |ty: u32, n: u64| -> usize {
-            // SAFETY: a pure function of its arguments.
-            unsafe { ffi::neuron_strata_row_bytes(ty as i32, n as i64) }
-        };
-        let key_w = gguf.upload_raw(&name("key"), row_bytes)?;
-        let value_w = gguf.upload_raw(&name("value"), row_bytes)?;
+        // The kernels read Q8_0: Flash-Next's GGUF stores these as
+        // Q8_0, Qwen4-35B-A3B's as BF16, quantized here at load.
+        let key_w = gguf.upload_q8_0(&name("key"))?;
+        let value_w = gguf.upload_q8_0(&name("value"))?;
         for (w, out) in [(&key_w, wide), (&value_w, n_embd)] {
             ensure!(
                 w.ggml_type == GGML_Q8_0 && w.dims == [n_embd as u64, out as u64],
@@ -256,9 +254,9 @@ impl PleNative {
                 },
                 "PLE input",
             )?;
-            dequant_q8_0(self.key_w.address(), n * wide, wq, stream)?;
+            dequant_f16(&self.key_w, n * wide, wq, stream)?;
             gemm(device, Elem::F16, x16, wq, key, nb, wide, n)?;
-            dequant_q8_0(self.value_w.address(), n * n, wq, stream)?;
+            dequant_f16(&self.value_w, n * n, wq, stream)?;
             gemm(device, Elem::F16, x16, wq, value, nb, n, n)?;
             // SAFETY: every span is carved above for `nb` tokens, the
             // residual holds `t` rows of `wide`, and the weights are the

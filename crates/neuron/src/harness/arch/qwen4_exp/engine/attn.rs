@@ -114,10 +114,15 @@ impl AttnWeights {
             Ok(w)
         };
         let wide = s.hc * s.n_embd;
+        let (hc_down, hc_up) = gdn::hc_projections(
+            gguf,
+            &name("hc_attn_down.weight"),
+            &name("hc_attn_up.weight"),
+        )?;
         let w = Self {
             hc_norm: gguf.upload_f32(&name("hc_attn_norm.weight"))?,
-            hc_down: gdn::hc_projection(gguf, &name("hc_attn_down.weight"))?,
-            hc_up: gdn::hc_projection(gguf, &name("hc_attn_up.weight"))?,
+            hc_down,
+            hc_up,
             hc_inject: gguf.upload_bf16(&name("hc_attn_inject.weight"))?,
             q: projection("attn_q.weight", s.n_embd, 2 * a.q_width())?,
             k: projection("attn_k.weight", s.n_embd, a.kv_width())?,

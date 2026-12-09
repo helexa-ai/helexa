@@ -91,6 +91,21 @@ pub fn q8_0_to_f32(bytes: &[u8]) -> Vec<f32> {
     out
 }
 
+/// f32 values to Q8_0 blocks, as ggml's `quantize_row_q8_0_ref`: per
+/// 32 values an f16 scale `amax / 127` and the values divided by it,
+/// rounded half away from zero. `values` is a whole number of blocks.
+pub fn f32_to_q8_0(values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() / Q8_0_BLOCK_VALUES * Q8_0_BLOCK_BYTES);
+    for block in values.as_chunks::<Q8_0_BLOCK_VALUES>().0 {
+        let amax = block.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        out.extend(f32_to_f16(d).to_le_bytes());
+        out.extend(block.iter().map(|&v| (v * id).round() as i8 as u8));
+    }
+    out
+}
+
 const Q6_K_BLOCK_VALUES: usize = 256;
 const Q6_K_BLOCK_BYTES: usize = 210;
 
@@ -182,7 +197,10 @@ mod device {
     use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr};
     use memmap2::Mmap;
 
-    use super::{GGML_BF16, GGML_F16, GGML_F32, f32_to_bf16, f32_to_f16, tensor_bytes, to_f32};
+    use super::{
+        GGML_BF16, GGML_F16, GGML_F32, GGML_Q8_0, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_VALUES, f32_to_bf16,
+        f32_to_f16, f32_to_q8_0, tensor_bytes, to_f32,
+    };
     use crate::cuda::strata as ffi;
     use crate::harness::arch::qwen4_exp::gguf_dense::GgufDenseSource;
     use crate::harness::arch::qwen4_exp::gguf_index::{GgufIndex, GgufTensor};
@@ -281,6 +299,16 @@ mod device {
         /// Bytes the tensor occupies.
         pub fn bytes(&self) -> Result<usize> {
             tensor_bytes(self.ggml_type, self.values())
+                .or_else(|| {
+                    // The K- and i-quants (Qwen4-35B-A3B's Q5_K embedding):
+                    // Strata's row size, which is 0 for a type it lacks.
+                    let row = *self.dims.first()?;
+                    let rows = self.values() / row as usize;
+                    // SAFETY: a pure function of its arguments.
+                    let bytes =
+                        unsafe { ffi::neuron_strata_row_bytes(self.ggml_type as i32, row as i64) };
+                    (bytes > 0).then_some(bytes * rows)
+                })
                 .with_context(|| format!("no size for ggml type {}", self.ggml_type))
         }
 
@@ -510,6 +538,26 @@ mod device {
             self.upload(&host, GGML_F32, dims)
         }
 
+        /// The tensor as Q8_0: as stored when it is, else converted from
+        /// any type [`to_f32`] reads (rounded, as ggml quantizes).
+        pub fn upload_q8_0(&self, name: &str) -> Result<DeviceTensor> {
+            let t = self.tensor(name)?;
+            if t.ggml_type == GGML_Q8_0 {
+                return self.upload_raw(name, |_, n| {
+                    n as usize / Q8_0_BLOCK_VALUES * Q8_0_BLOCK_BYTES
+                });
+            }
+            let (values, dims) = self.values_f32(name)?;
+            ensure!(
+                dims.first()
+                    .is_some_and(|&n| (n as usize).is_multiple_of(Q8_0_BLOCK_VALUES)),
+                "{name}: rows of {dims:?} are not whole Q8_0 blocks"
+            );
+            let host = f32_to_q8_0(&values);
+            self.note(name, host.len(), false);
+            self.upload(&host, GGML_Q8_0, dims)
+        }
+
         /// The tensor as IEEE half, rounded to nearest even.
         pub fn upload_f16(&self, name: &str) -> Result<DeviceTensor> {
             let (values, dims) = self.values_f32(name)?;
@@ -540,6 +588,43 @@ mod device {
 
 #[cfg(test)]
 mod tests {
+
+    /// Q8_0 quantization round-trips within half a step of each block's
+    /// scale, plus what storing the scale as f16 costs (at most 127
+    /// codes' worth of its 2^-11 relative error); a block's largest value
+    /// comes back to f16 precision, and a zero block to zeros.
+    #[test]
+    fn q8_0_quantization_round_trips() {
+        let values: Vec<f32> = (0..64)
+            .map(|i| ((i * 37 % 64) as f32 - 31.5) * 0.013)
+            .collect();
+        let back = q8_0_to_f32(&f32_to_q8_0(&values));
+        for (b, block) in values.chunks(32).enumerate() {
+            let step = block.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0;
+            for (i, &v) in block.iter().enumerate() {
+                assert!(
+                    (back[b * 32 + i] - v).abs() <= step * (0.5 + 127.0 / 2048.0),
+                    "{v}"
+                );
+            }
+        }
+        let max_at = values
+            .iter()
+            .take(32)
+            .enumerate()
+            .fold(
+                (0, 0f32),
+                |m, (i, v)| if v.abs() > m.1 { (i, v.abs()) } else { m },
+            )
+            .0;
+        assert!((back[max_at] - values[max_at]).abs() < 1e-3 * values[max_at].abs());
+        assert!(
+            q8_0_to_f32(&f32_to_q8_0(&[0.0; 32]))
+                .iter()
+                .all(|&v| v == 0.0)
+        );
+    }
+
     use super::*;
 
     /// Every finite half survives the trip through f32 and back, and

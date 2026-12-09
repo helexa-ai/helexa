@@ -65,6 +65,41 @@ pub fn engine_choice(var: &str, default: bool) -> bool {
     choice_from(std::env::var(var).ok().as_deref(), default)
 }
 
+/// Whether the native engine will serve a model on its own, every
+/// weight but the vision tower's read from its GGUF: a qwen4 family
+/// model with a compiled kernel set, in a build that has the kernels,
+/// with every native path on. Its safetensors checkpoint is then needed
+/// for the vision tower alone, and the model is built without candle's
+/// layers ([`model::Qwen4ExpForCausalLM::from_gguf`]). The fetch and the
+/// load both ask this, so what is fetched is what is read.
+pub fn engine_alone(cfg_text: &str, engine_gguf: bool) -> bool {
+    let shape_has_kernels = || {
+        config::Config::from_config_json(cfg_text)
+            .ok()
+            .and_then(|c| c.text_config.geometry())
+            .is_some()
+    };
+    cfg!(feature = "strata-kernels")
+        && engine_gguf
+        && config::is_qwen4_exp(cfg_text)
+        && [
+            "NEURON_NATIVE_DECODE",
+            "NEURON_NATIVE_PREFILL",
+            "NEURON_NATIVE_PREFILL_IMAGES",
+            "NEURON_NATIVE_ONLY",
+            "NEURON_STRATA_DENSE",
+        ]
+        .iter()
+        .all(|k| engine_choice(k, true))
+        && shape_has_kernels()
+}
+
+/// Whether a checkpoint tensor is one an engine-alone load still reads
+/// from the safetensors: the vision tower's, unless the tower is off.
+pub fn engine_alone_reads(tensor: &str) -> bool {
+    vision_placement() != VisionPlacement::Off && tensor.starts_with("model.visual.")
+}
+
 fn choice_from(value: Option<&str>, default: bool) -> bool {
     match value {
         Some("1") => true,

@@ -417,6 +417,21 @@ impl LoadedHandle {
     }
 }
 
+/// The snapshot directory a model's sidecars sit in: the tokenizer's,
+/// or above it for a tokenizer in [`CandleHarness::COMPAT_TOKENIZER_DIR`]
+/// (`generation_config.json` stays at the repo root).
+fn model_dir(tokenizer_path: &std::path::Path) -> PathBuf {
+    let dir = tokenizer_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    match dir.file_name() {
+        Some(n) if n == CandleHarness::COMPAT_TOKENIZER_DIR => {
+            dir.parent().unwrap_or(dir).to_path_buf()
+        }
+        _ => dir.to_path_buf(),
+    }
+}
+
 /// Whether a load holds its routed experts in host memory (#318).
 ///
 /// The spec decides when it says. When it does not — a cortex cold load
@@ -433,7 +448,9 @@ fn experts_on_host(spec: &ModelSpec, config_path: &std::path::Path, engine_gguf:
                     .ok()
                     .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                     .is_some_and(|v| {
-                        v.get("model_type").and_then(|x| x.as_str()) == Some("qwen4_exp")
+                        v.get("model_type")
+                            .and_then(|x| x.as_str())
+                            .is_some_and(super::arch::qwen4_exp::config::is_family)
                     })
         }
     }
@@ -1270,7 +1287,10 @@ impl ModelArch {
             ModelArch::LlamaQuantized(m) => m.forward(input, offset)?,
             ModelArch::LlamaDense(m) => m.forward(input, offset)?,
             ModelArch::Qwen3_5Dense(m) => m.forward(input, offset)?,
-            ModelArch::Qwen4Exp(m) => m.forward(input, offset)?,
+            ModelArch::Qwen4Exp(m) => {
+                let _native = m.enter_native();
+                m.forward(input, offset)?
+            }
         };
         squeeze_to_vocab(&raw)
     }
@@ -1301,7 +1321,10 @@ impl ModelArch {
             // Clears the KV caches, the QSA indexer's separate cache and
             // PLE's carried ids together — a survivor of any one of them
             // reads the previous request's text.
-            ModelArch::Qwen4Exp(m) => m.clear_kv_cache(),
+            ModelArch::Qwen4Exp(m) => {
+                let _native = m.enter_native();
+                m.clear_kv_cache()
+            }
         }
     }
 
@@ -1349,7 +1372,10 @@ impl ModelArch {
     pub fn snapshot_kv_cache(&self) -> Result<super::arch::snapshot::KvCacheSnapshot> {
         match self {
             ModelArch::Qwen3_5Dense(m) => Ok(m.snapshot_kv_cache()?),
-            ModelArch::Qwen4Exp(m) => Ok(m.snapshot_kv_cache()?),
+            ModelArch::Qwen4Exp(m) => {
+                let _native = m.enter_native();
+                Ok(m.snapshot_kv_cache()?)
+            }
             _ => anyhow::bail!("snapshot_kv_cache: architecture has no snapshot support"),
         }
     }
@@ -1366,7 +1392,10 @@ impl ModelArch {
     ) -> Result<Option<Tensor>> {
         match self {
             #[cfg(feature = "strata-kernels")]
-            ModelArch::Qwen4Exp(m) => m.prefill_with_snapshot(input, offset, cut),
+            ModelArch::Qwen4Exp(m) => {
+                let _native = m.enter_native();
+                m.prefill_with_snapshot(input, offset, cut)
+            }
             _ => {
                 let _ = (input, offset, cut);
                 Ok(None)
@@ -1379,7 +1408,10 @@ impl ModelArch {
     pub fn snapshot_at_cut(&mut self) -> Result<Option<super::arch::snapshot::KvCacheSnapshot>> {
         match self {
             #[cfg(feature = "strata-kernels")]
-            ModelArch::Qwen4Exp(m) => m.snapshot_at_cut(),
+            ModelArch::Qwen4Exp(m) => {
+                let _native = m.enter_native();
+                m.snapshot_at_cut()
+            }
             _ => Ok(None),
         }
     }
@@ -1392,7 +1424,10 @@ impl ModelArch {
     ) -> Result<()> {
         match self {
             ModelArch::Qwen3_5Dense(m) => Ok(m.restore_kv_cache(snap)?),
-            ModelArch::Qwen4Exp(m) => Ok(m.restore_kv_cache(snap)?),
+            ModelArch::Qwen4Exp(m) => {
+                let _native = m.enter_native();
+                Ok(m.restore_kv_cache(snap)?)
+            }
             _ => anyhow::bail!("restore_kv_cache: architecture has no snapshot support"),
         }
     }
@@ -1495,13 +1530,16 @@ impl ModelArch {
                 image_token_id,
                 chunk_size,
             )?,
-            ModelArch::Qwen4Exp(m) => m.prefill_with_images_chunked(
-                tokens,
-                offset,
-                image_pixels,
-                image_token_id,
-                chunk_size,
-            )?,
+            ModelArch::Qwen4Exp(m) => {
+                let _native = m.enter_native();
+                m.prefill_with_images_chunked(
+                    tokens,
+                    offset,
+                    image_pixels,
+                    image_token_id,
+                    chunk_size,
+                )?
+            }
             other => anyhow::bail!(
                 "prefill_with_images_chunked: architecture {} has no vision tower",
                 std::any::type_name_of_val(other)
@@ -1549,7 +1587,10 @@ impl ModelArch {
                     )
                 })?
                 .forward(image),
-            ModelArch::Qwen4Exp(m) => m.encode_image(image),
+            ModelArch::Qwen4Exp(m) => {
+                let _native = m.enter_native();
+                m.encode_image(image)
+            }
             other => anyhow::bail!(
                 "encode_image: architecture {} has no vision tower",
                 std::any::type_name_of_val(other)
@@ -1654,6 +1695,7 @@ pub(crate) const DENSE_SUPPORTED_MODEL_TYPES: &[&str] = &[
     "qwen3_moe",
     "qwen3_next",
     "qwen4_exp",
+    "qwen4_moe",
 ];
 
 /// Pre-flight check the operator's `config.json` against the set of
@@ -2895,6 +2937,38 @@ impl CandleHarness {
     /// Best-effort by design: plenty of repos ship none of them, and a
     /// miss is a debug line rather than a load failure. But the fetch
     /// has to happen, or the file is never on disk to be read.
+    /// Where a repo keeps a `tokenizer.json` for ecosystems without its
+    /// own tokenizer code: Qwen4-35B-A3B ships a tiktoken tokenizer, and
+    /// this folder holds the same vocabulary, with a chat template and
+    /// tokenizer config beside it.
+    const COMPAT_TOKENIZER_DIR: &'static str = "tokenizer-compat";
+
+    /// The model's `tokenizer.json`: at the repo root, else in
+    /// [`Self::COMPAT_TOKENIZER_DIR`], whose chat template and tokenizer
+    /// config are then fetched too, since the prompt format is read from
+    /// beside the tokenizer.
+    async fn fetch_tokenizer(
+        repo: &hf_hub::api::tokio::ApiRepo,
+        display_id: &str,
+    ) -> Result<PathBuf> {
+        let root = match repo.get("tokenizer.json").await {
+            Ok(path) => return Ok(path),
+            Err(e) => e,
+        };
+        let compat = format!("{}/tokenizer.json", Self::COMPAT_TOKENIZER_DIR);
+        let path = repo.get(&compat).await.map_err(|e| {
+            anyhow::anyhow!("fetch tokenizer.json from {display_id}: {root}; and {compat}: {e}")
+        })?;
+        for name in ["chat_template.jinja", "tokenizer_config.json"] {
+            let file = format!("{}/{name}", Self::COMPAT_TOKENIZER_DIR);
+            if let Err(e) = repo.get(&file).await {
+                tracing::debug!(model = %display_id, file = %file, error = %e, "compat sidecar absent");
+            }
+        }
+        tracing::info!(model = %display_id, "tokenizer read from {compat}");
+        Ok(path)
+    }
+
     async fn fetch_model_sidecars(repo: &hf_hub::api::tokio::ApiRepo, display_id: &str) {
         for name in Self::SIDECAR_FILES {
             match repo.get(name).await {
@@ -2926,6 +3000,22 @@ impl CandleHarness {
         spec: &ModelSpec,
         source_id: &cortex_core::source::ModelSourceId,
     ) -> Result<(PathBuf, PathBuf, Vec<PathBuf>)> {
+        let (config, tokenizer, safetensors, _) =
+            self.resolve_dense_files_for(spec, source_id, false).await?;
+        Ok((config, tokenizer, safetensors))
+    }
+
+    /// As [`Self::resolve_dense_files`]. With `engine_may_serve_alone`
+    /// (a load onto a device worker), a model the native engine will
+    /// serve alone ([`super::arch::qwen4_exp::engine_alone`]) fetches
+    /// only the shards the engine does not replace — the vision tower's
+    /// — and the returned flag says so.
+    async fn resolve_dense_files_for(
+        &self,
+        spec: &ModelSpec,
+        source_id: &cortex_core::source::ModelSourceId,
+        engine_may_serve_alone: bool,
+    ) -> Result<(PathBuf, PathBuf, Vec<PathBuf>, bool)> {
         let api = self.hf_api_for(&source_id.scheme)?;
         let repo = api.model(source_id.repo_path());
         let display_id = source_id.to_string();
@@ -2935,14 +3025,25 @@ impl CandleHarness {
             .get("config.json")
             .await
             .with_context(|| format!("fetch config.json from {display_id}"))?;
-        let tokenizer_path = repo
-            .get("tokenizer.json")
-            .await
-            .with_context(|| format!("fetch tokenizer.json from {display_id}"))?;
+        let tokenizer_path = Self::fetch_tokenizer(&repo, &display_id).await?;
         // Beside the tokenizer, so the sampling defaults and the
         // model's own prompt format are readable from the snapshot dir
         // at load (#272, #280).
         Self::fetch_model_sidecars(&repo, &display_id).await;
+
+        let alone = engine_may_serve_alone
+            && std::fs::read_to_string(&config_path).is_ok_and(|text| {
+                let gguf = self.engine_gguf(spec).is_some();
+                super::arch::qwen4_exp::engine_alone(&text, gguf)
+                    && experts_on_host(spec, &config_path, gguf)
+            });
+        if alone {
+            tracing::info!(
+                model = %display_id,
+                "the native engine serves this model from its GGUF alone; \
+                 fetching only the checkpoint shards it does not replace"
+            );
+        }
 
         // Prefer the sharded layout (most HF dense models > 5B ship it).
         let safetensors_paths = match repo.get("model.safetensors.index.json").await {
@@ -2958,8 +3059,9 @@ impl CandleHarness {
                         anyhow::anyhow!("safetensors index missing weight_map object")
                     })?;
                 let unique: std::collections::BTreeSet<String> = weight_map
-                    .values()
-                    .filter_map(|v| v.as_str().map(String::from))
+                    .iter()
+                    .filter(|(name, _)| !alone || super::arch::qwen4_exp::engine_alone_reads(name))
+                    .filter_map(|(_, v)| v.as_str().map(String::from))
                     .collect();
                 let mut paths = Vec::with_capacity(unique.len());
                 for fname in unique {
@@ -2980,7 +3082,7 @@ impl CandleHarness {
                 vec![p]
             }
         };
-        Ok((config_path, tokenizer_path, safetensors_paths))
+        Ok((config_path, tokenizer_path, safetensors_paths, alone))
     }
 
     /// Resolve + load a GGUF (pre-quantized) Qwen3. Returns the
@@ -3166,7 +3268,7 @@ impl CandleHarness {
                         .context("build Qwen3-Next dense model")?;
                     Ok(ModelArch::Qwen3_5Dense(model))
                 }
-                "qwen4_exp" => {
+                "qwen4_exp" | "qwen4_moe" => {
                     // Qwen3.8-Flash-Next. Like qwen3_5 it loads through
                     // the sharded backend; unlike it, the config is a
                     // separate type — the field vocabulary overlaps but
@@ -3411,10 +3513,7 @@ impl CandleHarness {
             );
             api.model(tokenizer_repo_path.clone())
         };
-        let tokenizer_path = tokenizer_repo
-            .get("tokenizer.json")
-            .await
-            .with_context(|| format!("fetch tokenizer.json from {tokenizer_repo_path}"))?;
+        let tokenizer_path = Self::fetch_tokenizer(&tokenizer_repo, &tokenizer_repo_path).await?;
         // Same repo as the tokenizer — a GGUF-only repo carries none of
         // them, and the base repo carries them all (#272, #280).
         Self::fetch_model_sidecars(&tokenizer_repo, &tokenizer_repo_path).await;
@@ -4396,8 +4495,8 @@ impl Harness for CandleHarness {
                     false,
                 )
             } else {
-                let (config_path, tokenizer_path, safetensors_paths) =
-                    self.resolve_dense_files(spec, &source_id).await?;
+                let (config_path, tokenizer_path, safetensors_paths, engine_alone) =
+                    self.resolve_dense_files_for(spec, &source_id, true).await?;
                 let meta = VisionMeta::from_config_path(&config_path);
                 // Context-limit physics (#67): single-GPU → world_size 1.
                 // `None` for dense archs with no profile builder — they
@@ -4439,6 +4538,7 @@ impl Harness for CandleHarness {
                         super::device_worker::ExpertLoad {
                             on_host: experts_on_host,
                             gguf: engine_gguf,
+                            alone: engine_alone,
                         },
                     )
                     .await
@@ -4580,12 +4680,9 @@ impl Harness for CandleHarness {
         // override overlaid on top (#283). Absent is fine — it falls
         // back to the built-in defaults, which is what every model did
         // before.
-        let generation_defaults = super::sampling::ModelGenerationDefaults::load_from_dir(
-            tokenizer_path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new(".")),
-        )
-        .with_operator_override(&spec.model_id, spec.sampling.as_ref());
+        let generation_defaults =
+            super::sampling::ModelGenerationDefaults::load_from_dir(&model_dir(&tokenizer_path))
+                .with_operator_override(&spec.model_id, spec.sampling.as_ref());
         // Which effort rungs this model actually accepts (#290), asked
         // of the template rather than assumed. Empty when it has no
         // effort control, which is the pre-#290 behaviour.
@@ -5949,12 +6046,9 @@ impl CandleHarness {
         // Same source as the single-GPU path (#272/#283): the model's own
         // generation_config.json, read from the snapshot dir, with the
         // operator override overlaid.
-        let generation_defaults = super::sampling::ModelGenerationDefaults::load_from_dir(
-            tokenizer_path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new(".")),
-        )
-        .with_operator_override(&spec.model_id, spec.sampling.as_ref());
+        let generation_defaults =
+            super::sampling::ModelGenerationDefaults::load_from_dir(&model_dir(&tokenizer_path))
+                .with_operator_override(&spec.model_id, spec.sampling.as_ref());
         // Which effort rungs this model actually accepts (#290), asked
         // of the template rather than assumed. Empty when it has no
         // effort control, which is the pre-#290 behaviour.
@@ -7664,7 +7758,11 @@ impl VisionMeta {
     /// not advertise vision, or image requests reach a model that cannot
     /// see them.
     fn from_config(v: &serde_json::Value, qwen4_vision: bool) -> Self {
-        if v.get("model_type").and_then(|t| t.as_str()) == Some("qwen4_exp") && !qwen4_vision {
+        if v.get("model_type")
+            .and_then(|t| t.as_str())
+            .is_some_and(super::arch::qwen4_exp::config::is_family)
+            && !qwen4_vision
+        {
             return Self::default();
         }
         let Some(vision_config) = v.get("vision_config") else {
@@ -9040,6 +9138,22 @@ fn unix_subsec_nanos() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// A tokenizer in the compat folder reads its generation defaults
+    /// from the repo root; any other from its own directory.
+    #[test]
+    fn sidecars_of_a_compat_tokenizer_are_read_from_the_root() {
+        let snap = std::path::Path::new("/c/snapshots/abc");
+        assert_eq!(model_dir(&snap.join("tokenizer.json")), snap);
+        assert_eq!(
+            model_dir(&snap.join("tokenizer-compat/tokenizer.json")),
+            snap
+        );
+        assert_eq!(
+            model_dir(&snap.join("other/tokenizer.json")),
+            snap.join("other")
+        );
+    }
+
     /// A reply is cut to what the cap leaves after the prompt (#430),
     /// and only when there is a cap.
     #[test]

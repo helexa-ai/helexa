@@ -206,6 +206,13 @@ pub(crate) fn run(device_index: u32, rx: Receiver<Job>, poisoned: Arc<AtomicBool
                 let _ = reply.send(result);
             }
             Job::DropArch { handle, reply } => {
+                // A model's native buffers are released through the
+                // kernel set they were made by.
+                #[cfg(feature = "strata-kernels")]
+                let _native = state.models.get(&handle).and_then(|m| match m.as_ref() {
+                    ModelArch::Qwen4Exp(m) => m.enter_native(),
+                    _ => None,
+                });
                 let removed = state.models.remove(&handle);
                 let was_present = removed.is_some();
                 // Prefix snapshots are scoped to the model: drop them
@@ -1440,7 +1447,7 @@ fn load_dense_inner(
                 .context("build Qwen3-Next dense model")?;
             Ok(ModelArch::Qwen3_5Dense(model))
         }
-        "qwen4_exp" => {
+        "qwen4_exp" | "qwen4_moe" => {
             // Qwen3.8-Flash-Next. Mirrors the CPU path in
             // `candle::load_arch_dense` — same config type, same
             // sharded backend, same in-situ quantisation.
@@ -1452,20 +1459,41 @@ fn load_dense_inner(
             // on anything this code can say (#315, #252).
             let cfg = crate::harness::arch::qwen4_exp::config::Config::from_config_json(&cfg_text)
                 .context("parse qwen4_exp config.json")?;
-            let sharded_vb = unsafe {
-                candle_nn::var_builder::ShardedSafeTensors::var_builder(
-                    safetensors_paths,
-                    dtype,
-                    device,
-                )
-                .context("build ShardedVarBuilder for qwen4_exp")?
+            // The native engine serves shapes it has kernels compiled
+            // for; any other member of the family is served by candle.
+            let geometry = cfg.text_config.geometry();
+            if geometry.is_none() && engine_gguf.is_some() {
+                tracing::warn!(
+                    hidden = cfg.text_config.hidden_size,
+                    layers = cfg.text_config.num_hidden_layers,
+                    experts = cfg.text_config.num_experts,
+                    "no native kernels for this model's shape; serving it without the GGUF engine"
+                );
+            }
+            let engine_gguf = engine_gguf.filter(|_| geometry.is_some());
+            #[cfg(feature = "strata-kernels")]
+            let _native = geometry.map(crate::cuda::strata::enter);
+            // Decided where the checkpoint was fetched, which then held
+            // the vision tower's shards only (#429).
+            let alone = experts.alone && engine_gguf.is_some();
+            let sharded_vb = if alone {
+                None
+            } else {
+                Some(unsafe {
+                    candle_nn::var_builder::ShardedSafeTensors::var_builder(
+                        safetensors_paths,
+                        dtype,
+                        device,
+                    )
+                    .context("build ShardedVarBuilder for qwen4_exp")?
+                })
             };
             // A second view of the same checkpoint, bound to host
             // memory, so host-resident experts are read straight there
             // rather than through 5.03 GB of VRAM per layer (#318).
             // Built once for the model: it maps the same files, and
             // mapping is not what costs.
-            let host_vb = if experts_on_host {
+            let host_vb = if experts_on_host && !alone {
                 Some(unsafe {
                     candle_nn::var_builder::ShardedSafeTensors::var_builder(
                         safetensors_paths,
@@ -1483,8 +1511,13 @@ fn load_dense_inner(
                 .filter(|_| experts_on_host);
             let (external_experts, native_experts) =
                 native_expert_source(&cfg, device, experts_on_host, tier_budget, engine_gguf)?;
-            let dense_source =
-                native_dense_source(&cfg, device, external_experts.is_some(), engine_gguf)?;
+            // A model built from its GGUF has no candle layers to share
+            // the dense projections with.
+            let dense_source = if alone {
+                None
+            } else {
+                native_dense_source(&cfg, device, external_experts.is_some(), engine_gguf)?
+            };
             let dense = native_dense_dyn(&dense_source);
             // The GGUF that serves the dense projections serves PLE's
             // n-gram table too: 27 GB of IQ4_NL on the model's disk rather
@@ -1499,31 +1532,43 @@ fn load_dense_inner(
             #[cfg(feature = "strata-kernels")]
             let mut ledger = VramLedger::start(device, "before the model");
             #[allow(unused_mut)]
-            let mut model = crate::harness::arch::qwen4_exp::model::Qwen4ExpForCausalLM::load(
-                &cfg,
-                dtype,
-                device,
-                &sharded_vb,
-                &crate::harness::arch::qwen4_exp::LoadOptions {
-                    quant,
-                    safetensors_paths,
-                    isq_cache,
-                    experts_vb: host_vb.as_ref(),
-                    expert_tier,
-                    external_experts,
-                    dense,
-                    ngram_gguf,
-                    // Host residency (#318) is what makes a model whose
-                    // experts exceed VRAM loadable; everything else in
-                    // the model still lands on the device.
-                    experts_onto: if experts_on_host {
-                        &candle_core::Device::Cpu
-                    } else {
-                        device
+            let mut model = if let (true, Some(gguf)) = (alone, engine_gguf) {
+                tracing::info!(
+                    "building the model from its GGUF: the native engine serves it alone"
+                );
+                crate::harness::arch::qwen4_exp::model::Qwen4ExpForCausalLM::from_gguf(
+                    &cfg, dtype, device, gguf,
+                )
+                .context("build qwen4_exp model from its GGUF")?
+            } else {
+                crate::harness::arch::qwen4_exp::model::Qwen4ExpForCausalLM::load(
+                    &cfg,
+                    dtype,
+                    device,
+                    sharded_vb
+                        .as_ref()
+                        .context("no checkpoint to build candle's layers from")?,
+                    &crate::harness::arch::qwen4_exp::LoadOptions {
+                        quant,
+                        safetensors_paths,
+                        isq_cache,
+                        experts_vb: host_vb.as_ref(),
+                        expert_tier,
+                        external_experts,
+                        dense,
+                        ngram_gguf,
+                        // Host residency (#318) is what makes a model whose
+                        // experts exceed VRAM loadable; everything else in
+                        // the model still lands on the device.
+                        experts_onto: if experts_on_host {
+                            &candle_core::Device::Cpu
+                        } else {
+                            device
+                        },
                     },
-                },
-            )
-            .context("build qwen4_exp model")?;
+                )
+                .context("build qwen4_exp model")?
+            };
             #[cfg(feature = "strata-kernels")]
             ledger.mark("candle's model");
             if let Some(vision) = qwen4_exp_vision(&cfg_text, safetensors_paths, dtype, device)? {

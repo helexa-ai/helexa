@@ -40,6 +40,16 @@ use crate::harness::arch::qwen3_5::rmsnorm::OutputGate;
 
 /// `model_type` for the multimodal wrapper.
 pub const MODEL_TYPE: &str = "qwen4_exp";
+/// Every top-level `model_type` of this architecture family. Qwen4-35B-A3B
+/// (`qwen4_moe`) is Flash-Next's design at a smaller shape: the same keys,
+/// the same tensors, different sizes.
+pub const MODEL_TYPES: &[&str] = &[MODEL_TYPE, "qwen4_moe"];
+
+/// Whether `model_type` names this architecture family.
+pub fn is_family(model_type: &str) -> bool {
+    MODEL_TYPES.contains(&model_type)
+}
+
 /// `model_type` of the nested `text_config`.
 pub const TEXT_MODEL_TYPE: &str = "qwen4_exp_text";
 
@@ -288,16 +298,116 @@ fn default_true() -> bool {
     true
 }
 
+/// The model shape a set of native kernels was compiled for. Strata's
+/// kernels fix their dimensions at compile time
+/// (`vendor/strata/engine/include/strata/core/geometries`), so neuron
+/// links one set per shape it serves and a model is served by the set
+/// whose shape is exactly its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Geometry {
+    /// Qwen3.8-Flash-Next: 2560 wide, 48 layers, 512 experts top-10.
+    FlashNext,
+    /// Qwen4-35B-A3B: 2048 wide, 40 layers, 256 experts top-8.
+    Q4Lite,
+}
+
+/// The dimensions a kernel set is compiled with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelDims {
+    pub hidden: usize,
+    pub layers: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub k_heads: usize,
+    pub v_heads: usize,
+    pub v_head_dim: usize,
+    pub experts: usize,
+    pub top_k: usize,
+    pub ff: usize,
+    pub shared_ff: usize,
+    pub hc: usize,
+    pub hc_lr: usize,
+}
+
+impl Geometry {
+    const ALL: [Geometry; 2] = [Geometry::FlashNext, Geometry::Q4Lite];
+
+    /// The dimensions this set was compiled with
+    /// (`vendor/strata/engine/include/strata/core/geometries`).
+    pub const fn dims(self) -> KernelDims {
+        match self {
+            Geometry::FlashNext => KernelDims {
+                hidden: 2560,
+                layers: 48,
+                heads: 24,
+                kv_heads: 2,
+                head_dim: 256,
+                k_heads: 16,
+                v_heads: 48,
+                v_head_dim: 128,
+                experts: 512,
+                top_k: 10,
+                ff: 640,
+                shared_ff: 640,
+                hc: 4,
+                hc_lr: 320,
+            },
+            Geometry::Q4Lite => KernelDims {
+                hidden: 2048,
+                layers: 40,
+                heads: 16,
+                kv_heads: 2,
+                head_dim: 256,
+                k_heads: 16,
+                v_heads: 32,
+                v_head_dim: 128,
+                experts: 256,
+                top_k: 8,
+                ff: 512,
+                shared_ff: 512,
+                hc: 4,
+                hc_lr: 256,
+            },
+        }
+    }
+}
+
+impl TextConfig {
+    fn kernel_dims(&self) -> KernelDims {
+        KernelDims {
+            hidden: self.hidden_size,
+            layers: self.num_hidden_layers,
+            heads: self.num_attention_heads,
+            kv_heads: self.num_key_value_heads,
+            head_dim: self.head_dim,
+            k_heads: self.linear_num_key_heads,
+            v_heads: self.linear_num_value_heads,
+            v_head_dim: self.linear_value_head_dim,
+            experts: self.num_experts,
+            top_k: self.num_experts_per_tok,
+            ff: self.moe_intermediate_size,
+            shared_ff: self.shared_expert_intermediate_size,
+            hc: self.hc_count,
+            hc_lr: self.hc_lowrank,
+        }
+    }
+
+    /// The native kernel set whose compiled shape is exactly this
+    /// model's, or `None` when no set fits: the model is then served
+    /// by candle alone.
+    pub fn geometry(&self) -> Option<Geometry> {
+        let dims = self.kernel_dims();
+        Geometry::ALL.into_iter().find(|g| g.dims() == dims)
+    }
+}
+
 /// Whether a `config.json` declares this architecture, so the harness
 /// can route it here rather than to the `qwen3_5` sibling.
 pub fn is_qwen4_exp(json: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(json)
         .ok()
-        .and_then(|v| {
-            v.get("model_type")
-                .and_then(|m| m.as_str())
-                .map(|m| m == MODEL_TYPE)
-        })
+        .and_then(|v| v.get("model_type").and_then(|m| m.as_str()).map(is_family))
         .unwrap_or(false)
 }
 
@@ -541,5 +651,51 @@ mod tests {
         assert_ne!(MODEL_TYPE, TEXT_MODEL_TYPE);
         assert!(!is_qwen4_exp(r#"{"model_type": "qwen4_exp_text"}"#));
         assert!(!is_qwen4_exp("not json"));
+        // Qwen4-35B-A3B is the same family; its text config is not.
+        assert!(is_qwen4_exp(r#"{"model_type": "qwen4_moe"}"#));
+        assert!(!is_qwen4_exp(r#"{"model_type": "qwen4_moe_text"}"#));
+    }
+
+    /// Qwen4-35B-A3B's `config.json` differs from Flash-Next's only in
+    /// these values (every key is shared), so it is the shipped config
+    /// with them replaced.
+    fn qwen4_35b() -> Config {
+        let mut v: serde_json::Value = serde_json::from_str(SHIPPED).unwrap();
+        v["model_type"] = "qwen4_moe".into();
+        let t = &mut v["text_config"];
+        t["model_type"] = "qwen4_moe_text".into();
+        for (k, n) in [
+            ("hc_lowrank", 256),
+            ("hidden_size", 2048),
+            ("linear_num_value_heads", 32),
+            ("make_ngram_vocab_size_divisible_by", 512),
+            ("max_position_embeddings", 1_048_576),
+            ("moe_intermediate_size", 512),
+            ("ngram_vocab_size_base", 10_000_000),
+            ("num_attention_heads", 16),
+            ("num_experts", 256),
+            ("num_experts_per_tok", 8),
+            ("num_hidden_layers", 40),
+            ("ple_embed_dim", 2048),
+            ("shared_expert_intermediate_size", 512),
+        ] {
+            t[k] = n.into();
+        }
+        if let Some(obj) = t.as_object_mut() {
+            obj.remove("layer_types");
+        }
+        Config::from_config_json(&v.to_string()).unwrap()
+    }
+
+    #[test]
+    fn each_shape_finds_its_own_kernels() {
+        assert_eq!(shipped().text_config.geometry(), Some(Geometry::FlashNext));
+        let q = qwen4_35b();
+        assert_eq!(q.text_config.layer_types.len(), 40);
+        assert_eq!(q.text_config.geometry(), Some(Geometry::Q4Lite));
+        // One dimension off any compiled shape and no set fits.
+        let mut off = q.text_config.clone();
+        off.num_experts_per_tok = 6;
+        assert_eq!(off.geometry(), None);
     }
 }

@@ -99,15 +99,27 @@ pub struct GdnWeights {
     pub(crate) ssm_a: DeviceTensor,
 }
 
-/// A hyper-connection down or up projection: the GGUF's Q8_0 as stored,
+/// A hyper-connection's down and up projections, in the one form the
+/// read takes for both: the GGUF's Q8_0 as stored when both are Q8_0,
 /// which the read takes directly and the prompt path dequantizes per use
-/// (Strata's STRATA_HC_Q8); BF16 otherwise, or with NEURON_HC_Q8=0 for an
-/// A/B.
-pub(crate) fn hc_projection(gguf: &Gguf, name: &str) -> Result<DeviceTensor> {
-    if gguf.ggml_type(name)? == GGML_Q8_0 && std::env::var("NEURON_HC_Q8").as_deref() != Ok("0") {
-        gguf.upload_raw(name, row_bytes)
+/// (Strata's STRATA_HC_Q8); BF16 for both otherwise (Qwen4-35B-A3B's up
+/// is Q6_K, and Strata converts that pair to BF16 too), or with
+/// NEURON_HC_Q8=0 for an A/B.
+pub(crate) fn hc_projections(
+    gguf: &Gguf,
+    down: &str,
+    up: &str,
+) -> Result<(DeviceTensor, DeviceTensor)> {
+    let q8 = gguf.ggml_type(down)? == GGML_Q8_0
+        && gguf.ggml_type(up)? == GGML_Q8_0
+        && std::env::var("NEURON_HC_Q8").as_deref() != Ok("0");
+    if q8 {
+        Ok((
+            gguf.upload_raw(down, row_bytes)?,
+            gguf.upload_raw(up, row_bytes)?,
+        ))
     } else {
-        gguf.upload_bf16(name)
+        Ok((gguf.upload_bf16(down)?, gguf.upload_bf16(up)?))
     }
 }
 
@@ -197,10 +209,15 @@ impl GdnWeights {
             Ok(w)
         };
         let wide = s.hc * s.n_embd;
+        let (hc_down, hc_up) = hc_projections(
+            gguf,
+            &name("hc_attn_down.weight"),
+            &name("hc_attn_up.weight"),
+        )?;
         let weights = Self {
             hc_norm: gguf.upload_f32(&name("hc_attn_norm.weight"))?,
-            hc_down: hc_projection(gguf, &name("hc_attn_down.weight"))?,
-            hc_up: hc_projection(gguf, &name("hc_attn_up.weight"))?,
+            hc_down,
+            hc_up,
             hc_inject: gguf.upload_bf16(&name("hc_attn_inject.weight"))?,
             qkv: projection("attn_qkv.weight", s.n_embd, s.channels())?,
             gate: projection("attn_gate.weight", s.n_embd, s.value())?,

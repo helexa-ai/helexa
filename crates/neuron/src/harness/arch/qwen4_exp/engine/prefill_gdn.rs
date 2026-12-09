@@ -18,7 +18,7 @@ use candle_core::CudaDevice;
 use candle_core::cuda_backend::cudarc::driver::CudaSlice;
 
 use super::gdn::{GdnShapes, GdnState, GdnWeights};
-use super::prefill_hc::{ChunkHc, HcWeights, dequant_q8_0};
+use super::prefill_hc::{ChunkHc, HcWeights, dequant_f16};
 use super::prefill_moe::{Elem, check, gemm, gemm_ld};
 use super::scratch::{Buf, Carve, DevAddr};
 use crate::cuda::strata as ffi;
@@ -26,10 +26,6 @@ use crate::cuda::strata as ffi;
 fn address(buf: &impl DevAddr) -> u64 {
     buf.dev_addr()
 }
-
-/// The heads Strata's prompt kernels are built for.
-const K_HEADS: usize = 16;
-const V_HEADS: usize = 48;
 
 impl GdnWeights {
     pub(crate) fn hc(&self) -> HcWeights<'_> {
@@ -61,9 +57,12 @@ impl PrefillGdn {
     /// Buffers for chunks of up to `cap` tokens; the large ones from
     /// `shared`, which the full-attention layers' carve too.
     pub fn new(device: &CudaDevice, s: &GdnShapes, cap: usize, shared: &mut Carve) -> Result<Self> {
+        let built = ffi::current_geometry().dims();
         ensure!(
-            (s.k_heads, s.v_heads) == (K_HEADS, V_HEADS),
-            "the prompt kernels are built for {K_HEADS}/{V_HEADS} heads; this model has {s:?}"
+            (s.k_heads, s.v_heads) == (built.k_heads, built.v_heads),
+            "the prompt kernels in use are built for {}/{} heads; this model has {s:?}",
+            built.k_heads,
+            built.v_heads
         );
         let (c, v, n) = (s.channels(), s.value(), s.n_embd);
         Ok(Self {
@@ -107,7 +106,7 @@ impl PrefillGdn {
         hc.read(device, w.hc(), s, r, t)?;
 
         // ---- the projections in
-        dequant_q8_0(w.qkv.address(), n * c, wq, stream)?;
+        dequant_f16(&w.qkv, n * c, wq, stream)?;
         gemm(
             device,
             Elem::F16,
@@ -118,7 +117,7 @@ impl PrefillGdn {
             c,
             n,
         )?;
-        dequant_q8_0(w.gate.address(), n * v, wq, stream)?;
+        dequant_f16(&w.gate, n * v, wq, stream)?;
         gemm(
             device,
             Elem::F16,
@@ -244,7 +243,7 @@ impl PrefillGdn {
         }
 
         // ---- out, and the hyper-connection write
-        dequant_q8_0(w.out.address(), v * n, wq, stream)?;
+        dequant_f16(&w.out, v * n, wq, stream)?;
         gemm(device, Elem::F16, address(&self.y16), wq, hc.bo(), t, n, v)?;
         hc.write(device, s, r, t, next_norm)
     }

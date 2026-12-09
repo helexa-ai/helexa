@@ -16,14 +16,16 @@
 #include <random>
 #include <vector>
 
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 
 namespace k = strata::kernels;
 
 namespace {
 
-constexpr int64_t kEmbd = 2560;
-constexpr int64_t kFf = 640;
+// The expert shape of the geometry this copy of the probe is compiled for.
+constexpr int64_t kEmbd = strata::core::kCompiledGeometry.n_embd;
+constexpr int64_t kFf = strata::core::kCompiledGeometry.n_ff;
 constexpr size_t kQ81Block = 36;  // fp16 scale, fp16 sum, 32 int8 values
 
 template <typename T>

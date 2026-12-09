@@ -433,8 +433,11 @@ int neuron_head_q6k(const float* x, const void* w, void* xq, float* y, int64_t n
     });
 }
 
-int neuron_router_top10(const float* logits, int32_t* ids, float* weights, void* stream) {
-    return guarded([&] { k::native_router_top10(logits, ids, weights, stream); });
+/// One token's top-`k` of `n_expert` router logits. Flash-Next's 512/10
+/// and Qwen4-35B-A3B's 256/8 are the pairs with kernels.
+int neuron_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, void* stream) {
+    if (!k::native_router_topk_supported(n_expert, k)) return 2;
+    return guarded([&] { k::native_router_topk(logits, ids, weights, n_expert, k, 1, stream); });
 }
 
 int neuron_moe_combine(const float* parts, const float* weights, const float* shared, float* output, int64_t n_embd,
