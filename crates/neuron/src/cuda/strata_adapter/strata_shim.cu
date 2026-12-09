@@ -195,6 +195,33 @@ int neuron_strata_copy_to_device(void* dst, const void* pinned_src, size_t bytes
     return cudaMemcpyAsync(dst, pinned_src, bytes, cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream));
 }
 
+// Many host-to-device copies in one call. Queued one by one, copies past
+// the driver's queue depth (about a thousand) each wait for an earlier one
+// to finish, so the host is held for the transfer; a batch is queued at
+// once. Falls back to single copies where the driver has no batch call.
+int neuron_strata_copy_batch_to_device(void* const* dsts, const void* const* pinned_srcs, const size_t* sizes,
+                                       size_t count, void* stream) {
+    if (count == 0) return cudaSuccess;
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    int device = 0;
+    cudaError_t e = cudaGetDevice(&device);
+    if (e != cudaSuccess) return e;
+    cudaMemcpyAttributes attrs{};
+    attrs.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    attrs.srcLocHint.type = cudaMemLocationTypeHost;
+    attrs.dstLocHint.type = cudaMemLocationTypeDevice;
+    attrs.dstLocHint.id = device;
+    size_t first = 0;
+    e = cudaMemcpyBatchAsync(dsts, pinned_srcs, sizes, count, &attrs, &first, 1, s);
+    if (e != cudaErrorNotSupported) return e;
+    (void) cudaGetLastError();
+    for (size_t i = 0; i < count; ++i) {
+        e = cudaMemcpyAsync(dsts[i], pinned_srcs[i], sizes[i], cudaMemcpyHostToDevice, s);
+        if (e != cudaSuccess) return e;
+    }
+    return cudaSuccess;
+}
+
 void* neuron_strata_host_alloc_mapped(size_t bytes) {
     void* p = nullptr;
     return cudaHostAlloc(&p, bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess ? p : nullptr;

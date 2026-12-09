@@ -46,6 +46,17 @@ unsafe extern "C" {
         bytes: usize,
         stream: *mut c_void,
     ) -> i32;
+    /// Queues `count` copies on `stream` in one call: `sizes[i]` bytes
+    /// from `pinned_srcs[i]` to `dsts[i]`, in no order among themselves.
+    /// The sources must stay unchanged until the stream has passed them;
+    /// the arrays are read during the call. Returns the CUDA status.
+    pub fn neuron_strata_copy_batch_to_device(
+        dsts: *const *mut c_void,
+        pinned_srcs: *const *const c_void,
+        sizes: *const usize,
+        count: usize,
+        stream: *mut c_void,
+    ) -> i32;
     /// Page-locked host memory mapped into the device's address space,
     /// or null. Freed with `neuron_strata_pinned_free`.
     pub fn neuron_strata_host_alloc_mapped(bytes: usize) -> *mut c_void;
