@@ -212,7 +212,8 @@ pub fn render_chat_template(
 
     // Compile the template against a fixed name so error messages
     // surface "chat_template" rather than `<template>`.
-    env.add_template("chat_template", template)
+    let template = without_generation_blocks(template);
+    env.add_template("chat_template", &template)
         .context("compile chat_template")?;
     let tmpl = env.get_template("chat_template").unwrap();
 
@@ -305,6 +306,42 @@ pub fn render_chat_template(
 /// render. A string that doesn't parse is left untouched — the render
 /// then fails loudly rather than silently (see
 /// `InferenceError::TemplateRenderFailed`).
+/// `template` with transformers' `{% generation %}` /
+/// `{% endgeneration %}` tags (Qwen4's template has them) rewritten as an
+/// always-true `if`, which minijinja knows. transformers renders them as
+/// plain pass-throughs; they only mark the assistant tokens for its
+/// training mask. Each tag keeps its own whitespace-control markers, so
+/// the rendered prompt is unchanged.
+fn without_generation_blocks(template: &str) -> std::borrow::Cow<'_, str> {
+    if !template.contains("generation") {
+        return template.into();
+    }
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{%") {
+        out.push_str(&rest[..start]);
+        let tag = &rest[start..];
+        let Some(end) = tag.find("%}") else {
+            out.push_str(tag);
+            return out.into();
+        };
+        let inner = &tag[2..end];
+        let open = inner.strip_prefix(['-', '+']).map_or("", |_| &inner[..1]);
+        let close = inner
+            .strip_suffix(['-', '+'])
+            .map_or("", |_| &inner[inner.len() - 1..]);
+        let body = inner[open.len()..inner.len() - close.len()].trim();
+        match body {
+            "generation" => out.push_str(&format!("{{%{open} if true {close}%}}")),
+            "endgeneration" => out.push_str(&format!("{{%{open} endif {close}%}}")),
+            _ => out.push_str(&tag[..end + 2]),
+        }
+        rest = &tag[end + 2..];
+    }
+    out.push_str(rest);
+    out.into()
+}
+
 fn normalize_tool_call_arguments(messages: &mut [Value]) {
     for msg in messages {
         let Some(tool_calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) else {
@@ -724,6 +761,31 @@ mod tests {
 <|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n\
 {%- endfor -%}\
 {%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+
+    /// transformers' generation tags render as pass-throughs, with the
+    /// same whitespace as the template without them; other tags and text
+    /// that merely mentions the word are left alone.
+    #[test]
+    fn generation_blocks_render_as_their_contents() {
+        let plain = "{%- for m in messages -%}<|im_start|>{{ m.role }}\n\
+            {%- if m.role == 'assistant' -%}  {{ m.content }}  {%- else -%}{{ m.content }}{%- endif -%}\
+            <|im_end|>\n{%- endfor -%}{#- generation -#}";
+        let tagged = plain.replace(
+            "{%- if m.role == 'assistant' -%}  {{ m.content }}  {%- else -%}",
+            "{%- if m.role == 'assistant' -%}{%- generation -%}  {{ m.content }}  {%- endgeneration -%}{%- else -%}",
+        );
+        assert_ne!(plain, tagged);
+        let messages = [user_msg("hello"), assistant_msg("hi")];
+        let want = render_chat_template(plain, &messages, &Value::Null, &Value::Null).unwrap();
+        let got = render_chat_template(&tagged, &messages, &Value::Null, &Value::Null).unwrap();
+        assert_eq!(got, want);
+        assert!(got.contains("assistanthi<|im_end|>"), "{got}");
+        assert_eq!(without_generation_blocks(plain), plain);
+        assert_eq!(
+            without_generation_blocks("{% generation %}x{%+ endgeneration +%}"),
+            "{% if true %}x{%+ endif +%}"
+        );
+    }
 
     #[test]
     fn renders_basic_conversation() {
