@@ -1,7 +1,7 @@
 # Vendored from Strata
 
 These files are an unmodified subset of [Strata](https://github.com/Niko1221/Strata)
-at commit `c9eea9679fa71b2bb73b4e46128d8b91748c93d1`, kept at their upstream paths so
+at commit `3f72fa282604d2405e00a73c928c5076bc0c0df0 (v0.2.29)`, kept at their upstream paths so
 their relative includes work and so they can be diffed against upstream.
 
 - Strata is MIT licensed. See `LICENSE`.
