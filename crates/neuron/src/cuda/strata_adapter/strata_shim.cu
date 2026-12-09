@@ -24,6 +24,8 @@ __global__ void table_set_kernel(unsigned long long* entry, unsigned long long v
 // are ranked by ascending expert id: the order the host-side builder
 // uses, so the arithmetic downstream is unchanged.
 constexpr int kMaxExperts = 1024;
+/// The routing kernel's one block.
+constexpr int kRouteThreads = 256;
 
 // An expert whose table entry is its host copy is a miss: it gets the
 // next arena slot, and `miss_src` records where the gather copies it
@@ -55,25 +57,76 @@ __global__ void route_groups_kernel(const uint32_t* ids, const float* w, int row
         if (x < (uint32_t) n_experts) atomicAdd(&counts[x], 1);
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
-        int g = 0, off = 0, m = 0;
-        for (int x = 0; x < n_experts; ++x) {
-            const int c = counts[x];
-            base[x] = off;
-            if (c > 0 && table[x] != skip) {
-                const unsigned long long at = table[x];
-                if (host_table != nullptr && at == host_table[x]) {
-                    grp_ptr[g] = arena + (unsigned long long) m * blob_bytes;
-                    miss_src[m] = at;
-                    ++m;
-                } else {
-                    grp_ptr[g] = at;
-                }
-                grp_start[g] = off;
-                ++g;
-                off += c;
-            }
+    // The groups, in ascending expert id: each thread takes a run of
+    // kPerThread experts, and a block-wide exclusive scan of each run's
+    // (entries, groups, misses) gives every expert its place. Serial on
+    // one thread this was most of the kernel's time: a dependent global
+    // read of the table for every expert, every layer of every token.
+    constexpr int kPerThread = kMaxExperts / kRouteThreads;
+    const int first = threadIdx.x * kPerThread;
+    unsigned long long at[kPerThread];
+    bool active[kPerThread], miss[kPerThread];
+    int run_off = 0, run_g = 0, run_m = 0;
+    for (int j = 0; j < kPerThread; ++j) {
+        const int x = first + j;
+        active[j] = false;
+        miss[j] = false;
+        if (x >= n_experts) continue;
+        const int c = counts[x];
+        if (c > 0) {
+            at[j] = table[x];
+            active[j] = at[j] != skip;
+            miss[j] = active[j] && host_table != nullptr && at[j] == host_table[x];
         }
+        if (active[j]) {
+            run_off += c;
+            ++run_g;
+            run_m += miss[j];
+        }
+    }
+    __shared__ int warp_sums[3][kRouteThreads / 32];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int inc_off = run_off, inc_g = run_g, inc_m = run_m;
+    for (int d = 1; d < 32; d <<= 1) {
+        const int o = __shfl_up_sync(0xffffffffu, inc_off, d);
+        const int gg = __shfl_up_sync(0xffffffffu, inc_g, d);
+        const int mm = __shfl_up_sync(0xffffffffu, inc_m, d);
+        if (lane >= d) {
+            inc_off += o;
+            inc_g += gg;
+            inc_m += mm;
+        }
+    }
+    if (lane == 31) {
+        warp_sums[0][warp] = inc_off;
+        warp_sums[1][warp] = inc_g;
+        warp_sums[2][warp] = inc_m;
+    }
+    __syncthreads();
+    int off = inc_off - run_off, g = inc_g - run_g, m = inc_m - run_m;
+    for (int w2 = 0; w2 < warp; ++w2) {
+        off += warp_sums[0][w2];
+        g += warp_sums[1][w2];
+        m += warp_sums[2][w2];
+    }
+    for (int j = 0; j < kPerThread; ++j) {
+        const int x = first + j;
+        if (x >= n_experts) break;
+        base[x] = off;
+        if (!active[j]) continue;
+        if (miss[j]) {
+            grp_ptr[g] = arena + (unsigned long long) m * blob_bytes;
+            miss_src[m] = at[j];
+            ++m;
+        } else {
+            grp_ptr[g] = at[j];
+        }
+        grp_start[g] = off;
+        ++g;
+        off += counts[x];
+    }
+    if (threadIdx.x == kRouteThreads - 1) {
+        // The last thread ends holding every group's and miss's count.
         grp_start[g] = off;
         *n_groups = g;
         if (n_miss != nullptr) *n_miss = m;
@@ -244,7 +297,7 @@ int neuron_strata_route_groups(const uint32_t* ids, const float* w, int rows, in
                                int32_t* ent_tok, float* w_out, unsigned long long* miss_src, int32_t* n_miss,
                                int32_t* owner, void* stream) {
     if (n_experts > kMaxExperts) return -1;
-    route_groups_kernel<<<1, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    route_groups_kernel<<<1, kRouteThreads, 0, static_cast<cudaStream_t>(stream)>>>(
         ids, w, rows, k, table, host_table, arena, blob_bytes, n_experts, skip, grp_ptr, grp_start, n_groups,
         ent_dst, ent_tok, w_out, miss_src, n_miss, owner);
     return cudaGetLastError();
