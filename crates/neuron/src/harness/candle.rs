@@ -417,6 +417,21 @@ impl LoadedHandle {
     }
 }
 
+/// The snapshot directory a model's sidecars sit in: the tokenizer's,
+/// or above it for a tokenizer in [`CandleHarness::COMPAT_TOKENIZER_DIR`]
+/// (`generation_config.json` stays at the repo root).
+fn model_dir(tokenizer_path: &std::path::Path) -> PathBuf {
+    let dir = tokenizer_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    match dir.file_name() {
+        Some(n) if n == CandleHarness::COMPAT_TOKENIZER_DIR => {
+            dir.parent().unwrap_or(dir).to_path_buf()
+        }
+        _ => dir.to_path_buf(),
+    }
+}
+
 /// Whether a load holds its routed experts in host memory (#318).
 ///
 /// The spec decides when it says. When it does not — a cortex cold load
@@ -2922,6 +2937,38 @@ impl CandleHarness {
     /// Best-effort by design: plenty of repos ship none of them, and a
     /// miss is a debug line rather than a load failure. But the fetch
     /// has to happen, or the file is never on disk to be read.
+    /// Where a repo keeps a `tokenizer.json` for ecosystems without its
+    /// own tokenizer code: Qwen4-35B-A3B ships a tiktoken tokenizer, and
+    /// this folder holds the same vocabulary, with a chat template and
+    /// tokenizer config beside it.
+    const COMPAT_TOKENIZER_DIR: &'static str = "tokenizer-compat";
+
+    /// The model's `tokenizer.json`: at the repo root, else in
+    /// [`Self::COMPAT_TOKENIZER_DIR`], whose chat template and tokenizer
+    /// config are then fetched too, since the prompt format is read from
+    /// beside the tokenizer.
+    async fn fetch_tokenizer(
+        repo: &hf_hub::api::tokio::ApiRepo,
+        display_id: &str,
+    ) -> Result<PathBuf> {
+        let root = match repo.get("tokenizer.json").await {
+            Ok(path) => return Ok(path),
+            Err(e) => e,
+        };
+        let compat = format!("{}/tokenizer.json", Self::COMPAT_TOKENIZER_DIR);
+        let path = repo.get(&compat).await.map_err(|e| {
+            anyhow::anyhow!("fetch tokenizer.json from {display_id}: {root}; and {compat}: {e}")
+        })?;
+        for name in ["chat_template.jinja", "tokenizer_config.json"] {
+            let file = format!("{}/{name}", Self::COMPAT_TOKENIZER_DIR);
+            if let Err(e) = repo.get(&file).await {
+                tracing::debug!(model = %display_id, file = %file, error = %e, "compat sidecar absent");
+            }
+        }
+        tracing::info!(model = %display_id, "tokenizer read from {compat}");
+        Ok(path)
+    }
+
     async fn fetch_model_sidecars(repo: &hf_hub::api::tokio::ApiRepo, display_id: &str) {
         for name in Self::SIDECAR_FILES {
             match repo.get(name).await {
@@ -2978,10 +3025,7 @@ impl CandleHarness {
             .get("config.json")
             .await
             .with_context(|| format!("fetch config.json from {display_id}"))?;
-        let tokenizer_path = repo
-            .get("tokenizer.json")
-            .await
-            .with_context(|| format!("fetch tokenizer.json from {display_id}"))?;
+        let tokenizer_path = Self::fetch_tokenizer(&repo, &display_id).await?;
         // Beside the tokenizer, so the sampling defaults and the
         // model's own prompt format are readable from the snapshot dir
         // at load (#272, #280).
@@ -3469,10 +3513,7 @@ impl CandleHarness {
             );
             api.model(tokenizer_repo_path.clone())
         };
-        let tokenizer_path = tokenizer_repo
-            .get("tokenizer.json")
-            .await
-            .with_context(|| format!("fetch tokenizer.json from {tokenizer_repo_path}"))?;
+        let tokenizer_path = Self::fetch_tokenizer(&tokenizer_repo, &tokenizer_repo_path).await?;
         // Same repo as the tokenizer — a GGUF-only repo carries none of
         // them, and the base repo carries them all (#272, #280).
         Self::fetch_model_sidecars(&tokenizer_repo, &tokenizer_repo_path).await;
@@ -4639,12 +4680,9 @@ impl Harness for CandleHarness {
         // override overlaid on top (#283). Absent is fine — it falls
         // back to the built-in defaults, which is what every model did
         // before.
-        let generation_defaults = super::sampling::ModelGenerationDefaults::load_from_dir(
-            tokenizer_path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new(".")),
-        )
-        .with_operator_override(&spec.model_id, spec.sampling.as_ref());
+        let generation_defaults =
+            super::sampling::ModelGenerationDefaults::load_from_dir(&model_dir(&tokenizer_path))
+                .with_operator_override(&spec.model_id, spec.sampling.as_ref());
         // Which effort rungs this model actually accepts (#290), asked
         // of the template rather than assumed. Empty when it has no
         // effort control, which is the pre-#290 behaviour.
@@ -6008,12 +6046,9 @@ impl CandleHarness {
         // Same source as the single-GPU path (#272/#283): the model's own
         // generation_config.json, read from the snapshot dir, with the
         // operator override overlaid.
-        let generation_defaults = super::sampling::ModelGenerationDefaults::load_from_dir(
-            tokenizer_path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new(".")),
-        )
-        .with_operator_override(&spec.model_id, spec.sampling.as_ref());
+        let generation_defaults =
+            super::sampling::ModelGenerationDefaults::load_from_dir(&model_dir(&tokenizer_path))
+                .with_operator_override(&spec.model_id, spec.sampling.as_ref());
         // Which effort rungs this model actually accepts (#290), asked
         // of the template rather than assumed. Empty when it has no
         // effort control, which is the pre-#290 behaviour.
@@ -9103,6 +9138,22 @@ fn unix_subsec_nanos() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// A tokenizer in the compat folder reads its generation defaults
+    /// from the repo root; any other from its own directory.
+    #[test]
+    fn sidecars_of_a_compat_tokenizer_are_read_from_the_root() {
+        let snap = std::path::Path::new("/c/snapshots/abc");
+        assert_eq!(model_dir(&snap.join("tokenizer.json")), snap);
+        assert_eq!(
+            model_dir(&snap.join("tokenizer-compat/tokenizer.json")),
+            snap
+        );
+        assert_eq!(
+            model_dir(&snap.join("other/tokenizer.json")),
+            snap.join("other")
+        );
+    }
+
     /// A reply is cut to what the cap leaves after the prompt (#430),
     /// and only when there is a cap.
     #[test]
