@@ -550,7 +550,11 @@ jobs:
             cuda_home: /usr/local/cuda-13.0
             build_jobs: 8
             nvcc_threads: 4
-            cargo_features: "cuda cudnn"
+            # strata-kernels (#429): Qwen4-35B-A3B's native engine on the
+            # 4090. Only qwen4-family models reach those kernels, so the
+            # flavour's other models are unchanged; flash-attn stays off
+            # for the same reason.
+            cargo_features: "cuda cudnn strata-kernels"
           - flavour: blackwell
             compute_cap: "120"
             runner: cuda-13.0
