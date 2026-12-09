@@ -100,24 +100,19 @@ pub struct GdnWeights {
 }
 
 /// A hyper-connection's down and up projections, in the one form the
-/// read takes for both: the GGUF's Q8_0 as stored when both are Q8_0,
-/// which the read takes directly and the prompt path dequantizes per use
-/// (Strata's STRATA_HC_Q8); BF16 for both otherwise (Qwen4-35B-A3B's up
-/// is Q6_K, and Strata converts that pair to BF16 too), or with
-/// NEURON_HC_Q8=0 for an A/B.
+/// read takes for both: Q8_0, which the read takes directly and the
+/// prompt path dequantizes per use (Strata's STRATA_HC_Q8). A projection
+/// stored as Q8_0 is uploaded as is (Flash-Next stores both so); any
+/// other is quantized at load (Qwen4-35B-A3B's up is Q6_K: as a BF16
+/// pair its read cost ~1.7x the Q8 one per token on a 4090). BF16 for
+/// both with NEURON_HC_Q8=0, for an A/B.
 pub(crate) fn hc_projections(
     gguf: &Gguf,
     down: &str,
     up: &str,
 ) -> Result<(DeviceTensor, DeviceTensor)> {
-    let q8 = gguf.ggml_type(down)? == GGML_Q8_0
-        && gguf.ggml_type(up)? == GGML_Q8_0
-        && std::env::var("NEURON_HC_Q8").as_deref() != Ok("0");
-    if q8 {
-        Ok((
-            gguf.upload_raw(down, row_bytes)?,
-            gguf.upload_raw(up, row_bytes)?,
-        ))
+    if std::env::var("NEURON_HC_Q8").as_deref() != Ok("0") {
+        Ok((gguf.upload_q8_0(down)?, gguf.upload_q8_0(up)?))
     } else {
         Ok((gguf.upload_bf16(down)?, gguf.upload_bf16(up)?))
     }

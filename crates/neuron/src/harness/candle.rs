@@ -8,12 +8,12 @@
 //!   compatible chat completion routed to the loaded model's forward
 //!   pass on a per-model serialised generation loop.
 
+use super::sampler::Sampler;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use candle_core::quantized::gguf_file;
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
-use candle_transformers::generation::LogitsProcessor;
 use candle_transformers::models::llama as llama_dense;
 use candle_transformers::models::quantized_llama::ModelWeights as QuantizedLlamaWeights;
 use candle_transformers::models::quantized_qwen3::ModelWeights as QuantizedQwen3Weights;
@@ -2487,7 +2487,7 @@ fn apply_sequence_penalties(
 pub(crate) fn sample_with_penalty(
     logits: &Tensor,
     history: &[u32],
-    logits_processor: &mut LogitsProcessor,
+    logits_processor: &mut Sampler,
     sampling: &super::sampling::SamplingParams,
     governor: Option<&mut super::reasoning_budget::ReasoningGovernor>,
 ) -> Result<u32> {
@@ -6518,7 +6518,7 @@ impl CandleHarness {
                     reused_for_task = reused as u32;
 
                     let mut logits_processor = {
-                        LogitsProcessor::from_sampling(sampling.seed, sampling.to_sampling())
+                        Sampler::from_sampling(sampling.seed, sampling.to_sampling())
                     };
 
                     // Chunked prefill — see `chunked_prefill_tp`. Each
@@ -8005,8 +8005,7 @@ async fn run_inference_with_images_via_worker(
     mut governor: Option<super::reasoning_budget::ReasoningGovernor>,
     eos_id: Option<u32>,
 ) -> Result<(Vec<u32>, String)> {
-    let mut logits_processor =
-        { LogitsProcessor::from_sampling(sampling.seed, sampling.to_sampling()) };
+    let mut logits_processor = { Sampler::from_sampling(sampling.seed, sampling.to_sampling()) };
 
     let mut generated: Vec<u32> = Vec::new();
     let prompt_len = prompt_tokens.len();
@@ -8439,8 +8438,7 @@ async fn run_inference_via_worker(
     mut governor: Option<super::reasoning_budget::ReasoningGovernor>,
     eos_id: Option<u32>,
 ) -> Result<(Vec<u32>, String)> {
-    let mut logits_processor =
-        { LogitsProcessor::from_sampling(sampling.seed, sampling.to_sampling()) };
+    let mut logits_processor = { Sampler::from_sampling(sampling.seed, sampling.to_sampling()) };
 
     let mut generated: Vec<u32> = Vec::new();
     let prompt_len = prompt_tokens.len();
@@ -8578,8 +8576,7 @@ async fn stream_inference_via_worker(
     // identity would be unsound for vision requests — they bypass the
     // prefix cache entirely (no restore, no snapshot).
     let prefix_cache = if images.is_some() { None } else { prefix_cache };
-    let mut logits_processor =
-        { LogitsProcessor::from_sampling(sampling.seed, sampling.to_sampling()) };
+    let mut logits_processor = { Sampler::from_sampling(sampling.seed, sampling.to_sampling()) };
 
     let mut all_tokens: Vec<u32> = Vec::new();
     // Incremental detokenizer. Replaces the old "decode cumulative
@@ -8927,8 +8924,7 @@ fn run_inference_streaming(
     tool_schemas: ToolSchemas,
     tx: &mpsc::Sender<InferenceEvent>,
 ) -> Result<()> {
-    let mut logits_processor =
-        { LogitsProcessor::from_sampling(sampling.seed, sampling.to_sampling()) };
+    let mut logits_processor = { Sampler::from_sampling(sampling.seed, sampling.to_sampling()) };
 
     let mut all_tokens: Vec<u32> = Vec::new();
     // Incremental detokenizer. See `stream_inference_via_worker` for
@@ -9518,10 +9514,11 @@ mod tests {
         );
     }
 
+    use super::super::sampler::Sampler;
     use super::super::sampling::SamplingParams;
     use super::sample_with_penalty;
     use candle_core::{Device, Tensor};
-    use candle_transformers::generation::{LogitsProcessor, Sampling};
+    use candle_transformers::generation::Sampling;
 
     /// A resolved `SamplingParams` with everything but the repetition
     /// knobs pinned to a deterministic sampler, so the assertions below
@@ -9708,7 +9705,7 @@ mod tests {
     fn the_requested_repetition_penalty_reaches_the_sampler() {
         let logits = Tensor::new(&[3.0f32, 2.0], &Device::Cpu).expect("logits");
         let history = [0u32];
-        let mut lp = LogitsProcessor::from_sampling(0, Sampling::ArgMax);
+        let mut lp = Sampler::from_sampling(0, Sampling::ArgMax);
 
         // 1.0 disables the penalty: the leading token still wins.
         let plain = sample_with_penalty(&logits, &history, &mut lp, &greedy_with(1.0, 64), None)
@@ -9734,7 +9731,7 @@ mod tests {
         let logits = Tensor::new(&[3.0f32, 2.0], &Device::Cpu).expect("logits");
         // Oldest first: token 1 was generated, then token 0.
         let history = [1u32, 0u32];
-        let mut lp = LogitsProcessor::from_sampling(0, Sampling::ArgMax);
+        let mut lp = Sampler::from_sampling(0, Sampling::ArgMax);
 
         // Window of 1 sees only the most recent token (0), penalising it
         // to 1.5 and leaving token 1 at 2.0.
@@ -9755,7 +9752,7 @@ mod tests {
     fn a_zero_window_disables_the_penalty() {
         let logits = Tensor::new(&[3.0f32, 2.0], &Device::Cpu).expect("logits");
         let history = [0u32];
-        let mut lp = LogitsProcessor::from_sampling(0, Sampling::ArgMax);
+        let mut lp = Sampler::from_sampling(0, Sampling::ArgMax);
         let sampled = sample_with_penalty(&logits, &history, &mut lp, &greedy_with(2.0, 0), None)
             .expect("sample");
         assert_eq!(sampled, 0);
