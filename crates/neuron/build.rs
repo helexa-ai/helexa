@@ -139,6 +139,9 @@ fn build_strata_kernels(build_dir: &std::path::Path) {
         "router_top10",
         "qsa_prompt_attn",
         "kv_q8",
+        // AMD's fused hyper-connection read; on CUDA it compiles to the
+        // no-op hooks `fused_gr` calls.
+        "rdna_gr",
     ] {
         sources.push((
             format!("strata_{kernel}.o"),

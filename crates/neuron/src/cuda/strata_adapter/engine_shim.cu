@@ -48,9 +48,6 @@ bool& pdl_scope() {
 }
 bool pdl_supported() { return false; }
 bool pdl_launch_ok(const void*, cudaStream_t) { return false; }
-// fused_gr.cu's AMD read, defined upstream in the HIP build only.
-bool rdna_gr_enabled() { return false; }
-void rdna_gr_read_multi(const FusedGrArgs*, int, float*, void*, unsigned long long*, int) {}
 // fused_gr.cu's profiling stamps, defined upstream with the verify windows;
 // only called with a stamp buffer, which the engine never passes.
 void gpu_stamp(unsigned long long*, int, void*) {}
