@@ -166,6 +166,62 @@ fn build_strata_kernels(build_dir: &std::path::Path) {
             vendor.join(format!("src/prefill/{kernel}.{ext}")),
         ));
     }
+    // One set per model shape neuron serves (`vendor/strata/engine/include/
+    // strata/core/geometries`). Flash-Next's is upstream's default and
+    // needs nothing added; Qwen4-35B-A3B's (`q4_lite`) is selected the way
+    // upstream's cmake does it, through a generated `geometry_selected.hpp`
+    // first on the include path, with the macros upstream defines for that
+    // shape.
+    let mut objects = compile_strata_set(&cap, &vendor, &sources, build_dir, "", &[]);
+    let q4_dir = build_dir.join("strata_geometry_q4_lite");
+    std::fs::create_dir_all(q4_dir.join("strata/core")).expect("geometry include dir");
+    std::fs::write(
+        q4_dir.join("strata/core/geometry_selected.hpp"),
+        format!(
+            "#pragma once\n#include \"{}\"\n",
+            vendor
+                .join("include/strata/core/geometries/q4_lite.hpp")
+                .display()
+        ),
+    )
+    .expect("write geometry_selected.hpp");
+    let q4_objects = compile_strata_set(
+        &cap,
+        &vendor,
+        &sources,
+        build_dir,
+        "q4l_",
+        &[
+            format!("-I{}", q4_dir.display()),
+            "-DSTRATA_Q4_OPT=1".to_string(),
+            "-DSTRATA_KV_FP8=1".to_string(),
+        ],
+    );
+    rename_apart(&q4_objects, build_dir, "q4l_");
+    objects.extend(q4_objects);
+    let library = build_dir.join("libneuronstrata.a");
+    let _ = std::fs::remove_file(&library);
+    let status = Command::new("ar")
+        .arg("rcs")
+        .arg(&library)
+        .args(&objects)
+        .status()
+        .expect("run ar");
+    assert!(status.success(), "ar failed");
+    println!("cargo:rustc-link-lib=static=neuronstrata");
+}
+
+/// Compiles one geometry's set of Strata sources into `build_dir`, object
+/// names prefixed with `prefix`, `extra` added to every nvcc line.
+#[cfg(feature = "strata-kernels")]
+fn compile_strata_set(
+    cap: &str,
+    vendor: &std::path::Path,
+    sources: &[(String, std::path::PathBuf)],
+    build_dir: &std::path::Path,
+    prefix: &str,
+    extra: &[String],
+) -> Vec<std::path::PathBuf> {
     // Independent translation units, compiled side by side but no more at
     // once than cargo's job count: each nvcc of these takes gigabytes, and
     // two dozen together kill a small CI runner without a word.
@@ -178,8 +234,7 @@ fn build_strata_kernels(build_dir: &std::path::Path) {
     let mut objects: Vec<(usize, std::path::PathBuf)> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
-                let (cap, vendor, sources, next, build_dir) =
-                    (&cap, &vendor, &sources, &next, &build_dir);
+                let next = &next;
                 scope.spawn(move || {
                     let mut done = Vec::new();
                     loop {
@@ -187,7 +242,7 @@ fn build_strata_kernels(build_dir: &std::path::Path) {
                         let Some((name, source)) = sources.get(i) else {
                             return done;
                         };
-                        let object = build_dir.join(name);
+                        let object = build_dir.join(format!("{prefix}{name}"));
                         // Upstream builds its prompt library with these;
                         // the prompt kernels' numbers are its numbers.
                         let prompt: &[&str] = if name.starts_with("strata_pf_") {
@@ -202,6 +257,7 @@ fn build_strata_kernels(build_dir: &std::path::Path) {
                                 "--generate-code=arch=compute_{cap},code=[compute_{cap},sm_{cap}]"
                             ))
                             .args(["-DSTRATA_Q6K_EXPERTS=1", "-DSTRATA_VERIFY_MAX_T=8"])
+                            .args(extra)
                             .arg(format!("-I{}", vendor.join("third_party/ggml").display()))
                             .arg(format!("-I{}", vendor.join("include").display()))
                             .args(["--compiler-options", "-fPIC", "-c"])
@@ -223,17 +279,45 @@ fn build_strata_kernels(build_dir: &std::path::Path) {
     });
     // In source order, so the archive does not depend on scheduling.
     objects.sort_by_key(|(i, _)| *i);
-    let objects: Vec<std::path::PathBuf> = objects.into_iter().map(|(_, o)| o).collect();
-    let library = build_dir.join("libneuronstrata.a");
-    let _ = std::fs::remove_file(&library);
-    let status = Command::new("ar")
-        .arg("rcs")
-        .arg(&library)
-        .args(&objects)
-        .status()
-        .expect("run ar");
-    assert!(status.success(), "ar failed");
-    println!("cargo:rustc-link-lib=static=neuronstrata");
+    objects.into_iter().map(|(_, o)| o).collect()
+}
+
+/// Renames every global symbol `objects` define to `prefix` + its name,
+/// in those objects only, so a second geometry's set links beside the
+/// first. That covers the C entry points Rust calls (declared with the
+/// same prefix in `src/cuda/strata.rs`), the kernels' host stubs, and the
+/// inline and template functions both sets define: left alone, the linker
+/// would keep one copy of each for both shapes.
+#[cfg(feature = "strata-kernels")]
+fn rename_apart(objects: &[std::path::PathBuf], build_dir: &std::path::Path, prefix: &str) {
+    let mut symbols = std::collections::BTreeSet::new();
+    for object in objects {
+        let out = Command::new("nm")
+            .args(["-g", "--defined-only", "-P"])
+            .arg(object)
+            .output()
+            .expect("run nm");
+        assert!(out.status.success(), "nm failed on {}", object.display());
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(name) = line.split_whitespace().next() {
+                symbols.insert(name.to_string());
+            }
+        }
+    }
+    let map = build_dir.join(format!("{prefix}symbols.map"));
+    let lines: String = symbols
+        .iter()
+        .map(|s| format!("{s} {prefix}{s}\n"))
+        .collect();
+    std::fs::write(&map, lines).expect("write symbol map");
+    for object in objects {
+        let status = Command::new("objcopy")
+            .arg(format!("--redefine-syms={}", map.display()))
+            .arg(object)
+            .status()
+            .expect("run objcopy");
+        assert!(status.success(), "objcopy failed on {}", object.display());
+    }
 }
 
 /// Emit `cargo:rustc-env=` vars consumed by `env!()` in `src/version.rs`

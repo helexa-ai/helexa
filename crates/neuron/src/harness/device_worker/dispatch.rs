@@ -206,6 +206,13 @@ pub(crate) fn run(device_index: u32, rx: Receiver<Job>, poisoned: Arc<AtomicBool
                 let _ = reply.send(result);
             }
             Job::DropArch { handle, reply } => {
+                // A model's native buffers are released through the
+                // kernel set they were made by.
+                #[cfg(feature = "strata-kernels")]
+                let _native = state.models.get(&handle).and_then(|m| match m.as_ref() {
+                    ModelArch::Qwen4Exp(m) => m.enter_native(),
+                    _ => None,
+                });
                 let removed = state.models.remove(&handle);
                 let was_present = removed.is_some();
                 // Prefix snapshots are scoped to the model: drop them
@@ -1440,7 +1447,7 @@ fn load_dense_inner(
                 .context("build Qwen3-Next dense model")?;
             Ok(ModelArch::Qwen3_5Dense(model))
         }
-        "qwen4_exp" => {
+        "qwen4_exp" | "qwen4_moe" => {
             // Qwen3.8-Flash-Next. Mirrors the CPU path in
             // `candle::load_arch_dense` — same config type, same
             // sharded backend, same in-situ quantisation.
@@ -1460,6 +1467,20 @@ fn load_dense_inner(
                 )
                 .context("build ShardedVarBuilder for qwen4_exp")?
             };
+            // The native engine serves shapes it has kernels compiled
+            // for; any other member of the family is served by candle.
+            let geometry = cfg.text_config.geometry();
+            if geometry.is_none() && engine_gguf.is_some() {
+                tracing::warn!(
+                    hidden = cfg.text_config.hidden_size,
+                    layers = cfg.text_config.num_hidden_layers,
+                    experts = cfg.text_config.num_experts,
+                    "no native kernels for this model's shape; serving it without the GGUF engine"
+                );
+            }
+            let engine_gguf = engine_gguf.filter(|_| geometry.is_some());
+            #[cfg(feature = "strata-kernels")]
+            let _native = geometry.map(crate::cuda::strata::enter);
             // A second view of the same checkpoint, bound to host
             // memory, so host-resident experts are read straight there
             // rather than through 5.03 GB of VRAM per layer (#318).

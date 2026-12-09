@@ -156,6 +156,8 @@ pub struct Qwen4ExpForCausalLM {
     ngram: Option<NGramEmbedding>,
     rotary: Arc<RotaryEmbedding>,
     hc_count: usize,
+    /// The native kernel set compiled for this model's shape, if any.
+    geometry: Option<super::config::Geometry>,
     device: Device,
     dtype: DType,
     /// Every cached position's place on the three M-RoPE axes, `(3, n)`
@@ -401,6 +403,7 @@ impl Qwen4ExpForCausalLM {
             ngram,
             rotary,
             hc_count: text.hc_count,
+            geometry: text.geometry(),
             device: device.clone(),
             dtype,
             mrope: None,
@@ -623,6 +626,22 @@ impl Qwen4ExpForCausalLM {
         if let Some(native) = self.native.as_ref().filter(|n| n.only) {
             return Some(native.decoder.max_len());
         }
+        None
+    }
+
+    /// Sends this thread's native kernel calls to the set compiled for
+    /// this model's shape until the guard drops. Every entry point that
+    /// can reach a kernel holds one: the sets share their symbol names
+    /// apart from a prefix, and their device-side state is per set.
+    #[cfg(feature = "strata-kernels")]
+    pub fn enter_native(&self) -> Option<crate::cuda::strata::GeometryScope> {
+        self.geometry.map(crate::cuda::strata::enter)
+    }
+
+    /// No native kernels in this build, so nothing to enter.
+    #[cfg(not(feature = "strata-kernels"))]
+    pub fn enter_native(&self) -> Option<std::convert::Infallible> {
+        let _ = self.geometry;
         None
     }
 

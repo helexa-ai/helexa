@@ -433,7 +433,9 @@ fn experts_on_host(spec: &ModelSpec, config_path: &std::path::Path, engine_gguf:
                     .ok()
                     .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                     .is_some_and(|v| {
-                        v.get("model_type").and_then(|x| x.as_str()) == Some("qwen4_exp")
+                        v.get("model_type")
+                            .and_then(|x| x.as_str())
+                            .is_some_and(super::arch::qwen4_exp::config::is_family)
                     })
         }
     }
@@ -1270,7 +1272,10 @@ impl ModelArch {
             ModelArch::LlamaQuantized(m) => m.forward(input, offset)?,
             ModelArch::LlamaDense(m) => m.forward(input, offset)?,
             ModelArch::Qwen3_5Dense(m) => m.forward(input, offset)?,
-            ModelArch::Qwen4Exp(m) => m.forward(input, offset)?,
+            ModelArch::Qwen4Exp(m) => {
+                let _native = m.enter_native();
+                m.forward(input, offset)?
+            }
         };
         squeeze_to_vocab(&raw)
     }
@@ -1301,7 +1306,10 @@ impl ModelArch {
             // Clears the KV caches, the QSA indexer's separate cache and
             // PLE's carried ids together — a survivor of any one of them
             // reads the previous request's text.
-            ModelArch::Qwen4Exp(m) => m.clear_kv_cache(),
+            ModelArch::Qwen4Exp(m) => {
+                let _native = m.enter_native();
+                m.clear_kv_cache()
+            }
         }
     }
 
@@ -1349,7 +1357,10 @@ impl ModelArch {
     pub fn snapshot_kv_cache(&self) -> Result<super::arch::snapshot::KvCacheSnapshot> {
         match self {
             ModelArch::Qwen3_5Dense(m) => Ok(m.snapshot_kv_cache()?),
-            ModelArch::Qwen4Exp(m) => Ok(m.snapshot_kv_cache()?),
+            ModelArch::Qwen4Exp(m) => {
+                let _native = m.enter_native();
+                Ok(m.snapshot_kv_cache()?)
+            }
             _ => anyhow::bail!("snapshot_kv_cache: architecture has no snapshot support"),
         }
     }
@@ -1366,7 +1377,10 @@ impl ModelArch {
     ) -> Result<Option<Tensor>> {
         match self {
             #[cfg(feature = "strata-kernels")]
-            ModelArch::Qwen4Exp(m) => m.prefill_with_snapshot(input, offset, cut),
+            ModelArch::Qwen4Exp(m) => {
+                let _native = m.enter_native();
+                m.prefill_with_snapshot(input, offset, cut)
+            }
             _ => {
                 let _ = (input, offset, cut);
                 Ok(None)
@@ -1379,7 +1393,10 @@ impl ModelArch {
     pub fn snapshot_at_cut(&mut self) -> Result<Option<super::arch::snapshot::KvCacheSnapshot>> {
         match self {
             #[cfg(feature = "strata-kernels")]
-            ModelArch::Qwen4Exp(m) => m.snapshot_at_cut(),
+            ModelArch::Qwen4Exp(m) => {
+                let _native = m.enter_native();
+                m.snapshot_at_cut()
+            }
             _ => Ok(None),
         }
     }
@@ -1392,7 +1409,10 @@ impl ModelArch {
     ) -> Result<()> {
         match self {
             ModelArch::Qwen3_5Dense(m) => Ok(m.restore_kv_cache(snap)?),
-            ModelArch::Qwen4Exp(m) => Ok(m.restore_kv_cache(snap)?),
+            ModelArch::Qwen4Exp(m) => {
+                let _native = m.enter_native();
+                Ok(m.restore_kv_cache(snap)?)
+            }
             _ => anyhow::bail!("restore_kv_cache: architecture has no snapshot support"),
         }
     }
@@ -1495,13 +1515,16 @@ impl ModelArch {
                 image_token_id,
                 chunk_size,
             )?,
-            ModelArch::Qwen4Exp(m) => m.prefill_with_images_chunked(
-                tokens,
-                offset,
-                image_pixels,
-                image_token_id,
-                chunk_size,
-            )?,
+            ModelArch::Qwen4Exp(m) => {
+                let _native = m.enter_native();
+                m.prefill_with_images_chunked(
+                    tokens,
+                    offset,
+                    image_pixels,
+                    image_token_id,
+                    chunk_size,
+                )?
+            }
             other => anyhow::bail!(
                 "prefill_with_images_chunked: architecture {} has no vision tower",
                 std::any::type_name_of_val(other)
@@ -1549,7 +1572,10 @@ impl ModelArch {
                     )
                 })?
                 .forward(image),
-            ModelArch::Qwen4Exp(m) => m.encode_image(image),
+            ModelArch::Qwen4Exp(m) => {
+                let _native = m.enter_native();
+                m.encode_image(image)
+            }
             other => anyhow::bail!(
                 "encode_image: architecture {} has no vision tower",
                 std::any::type_name_of_val(other)
@@ -1654,6 +1680,7 @@ pub(crate) const DENSE_SUPPORTED_MODEL_TYPES: &[&str] = &[
     "qwen3_moe",
     "qwen3_next",
     "qwen4_exp",
+    "qwen4_moe",
 ];
 
 /// Pre-flight check the operator's `config.json` against the set of
@@ -3166,7 +3193,7 @@ impl CandleHarness {
                         .context("build Qwen3-Next dense model")?;
                     Ok(ModelArch::Qwen3_5Dense(model))
                 }
-                "qwen4_exp" => {
+                "qwen4_exp" | "qwen4_moe" => {
                     // Qwen3.8-Flash-Next. Like qwen3_5 it loads through
                     // the sharded backend; unlike it, the config is a
                     // separate type — the field vocabulary overlaps but
@@ -7664,7 +7691,11 @@ impl VisionMeta {
     /// not advertise vision, or image requests reach a model that cannot
     /// see them.
     fn from_config(v: &serde_json::Value, qwen4_vision: bool) -> Self {
-        if v.get("model_type").and_then(|t| t.as_str()) == Some("qwen4_exp") && !qwen4_vision {
+        if v.get("model_type")
+            .and_then(|t| t.as_str())
+            .is_some_and(super::arch::qwen4_exp::config::is_family)
+            && !qwen4_vision
+        {
             return Self::default();
         }
         let Some(vision_config) = v.get("vision_config") else {
