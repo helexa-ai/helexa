@@ -557,13 +557,29 @@ impl Qwen4ExpForCausalLM {
         );
         native.only = true;
         native.active = false;
+        // What each piece gives back, at debug: a piece something else
+        // still holds frees nothing.
+        let mut free = native.decoder.free_bytes()?;
+        let mut mark =
+            |decoder: &super::engine::decoder::NativeDecoder, what: &str| -> Result<()> {
+                let now = decoder.free_bytes()?;
+                tracing::debug!(
+                    what,
+                    freed_mb = (now as i64 - free as i64) >> 20,
+                    "candle release"
+                );
+                free = now;
+                Ok(())
+            };
         self.layers = Vec::new();
+        mark(&native.decoder, "layers")?;
         // Nothing but the engine reads the embedding now, and it reads
         // it from host memory: candle's copy on the card goes (#433).
         // A single-row decode is all that routes experts now.
         native.decoder.limit_routed_rows()?;
         let moved = native.decoder.embedding_to_host()?;
         self.embed_tokens = None;
+        mark(&native.decoder, "embedding")?;
         tracing::info!(
             mb = moved >> 20,
             "embedding moved to mapped host memory for the native engine"
@@ -571,6 +587,7 @@ impl Qwen4ExpForCausalLM {
         // Likewise the LM head, when the engine holds its own.
         if native.decoder.owns_head() {
             self.lm_head = None;
+            mark(&native.decoder, "lm head")?;
         }
         // The tower serves only image prompts: on the model's card it is
         // loaded for each one, and the cache holds its memory meanwhile.
