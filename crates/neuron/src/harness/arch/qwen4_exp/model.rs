@@ -504,20 +504,22 @@ impl Qwen4ExpForCausalLM {
     /// single-token forward runs on it.
     #[cfg(feature = "strata-kernels")]
     pub fn attach_native_decoder(&mut self, decoder: super::engine::decoder::NativeDecoder) {
-        let prefill_chunk =
-            (std::env::var("NEURON_NATIVE_PREFILL").as_deref() == Ok("1")).then(|| {
-                std::env::var("NEURON_PREFILL_CHUNK_TOKENS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .filter(|&n: &usize| n > 0)
-                    .unwrap_or(2048)
-            });
+        // Prompts read in chunks of up to 16,384 tokens by default: the
+        // buffers borrow from the expert cache, and a larger chunk streams
+        // each missing expert across the bus fewer times (#433).
+        let prefill_chunk = super::engine_choice("NEURON_NATIVE_PREFILL", true).then(|| {
+            std::env::var("NEURON_PREFILL_CHUNK_TOKENS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&n: &usize| n > 0)
+                .unwrap_or(16_384)
+        });
         self.native = Some(NativeDecode {
             decoder,
             active: false,
             enabled: true,
             prefill_chunk,
-            images: std::env::var("NEURON_NATIVE_PREFILL_IMAGES").as_deref() == Ok("1"),
+            images: super::engine_choice("NEURON_NATIVE_PREFILL_IMAGES", true),
             len: 0,
             only: false,
             cut_carried: None,
@@ -620,6 +622,19 @@ impl Qwen4ExpForCausalLM {
         #[cfg(feature = "strata-kernels")]
         if let Some(native) = self.native.as_ref().filter(|n| n.only) {
             return Some(native.decoder.max_len());
+        }
+        None
+    }
+
+    /// How many prompt tokens this model wants per forward, when it
+    /// knows better than the serving default: the native engine reads a
+    /// prompt in chunks of its own and streams every missing expert
+    /// across the bus once per call, so handing it 512-token pieces
+    /// costs a pass over the expert store per piece (#433).
+    pub fn prefill_chunk(&self) -> Option<usize> {
+        #[cfg(feature = "strata-kernels")]
+        if let Some(native) = self.native.as_ref().filter(|n| n.only && n.enabled) {
+            return native.prefill_chunk;
         }
         None
     }

@@ -579,10 +579,11 @@ fn device_address<T: candle_core::cuda_backend::cudarc::driver::DeviceRepr + 'st
     slice.device_ptr(slice.stream()).0
 }
 
-/// `NEURON_EXPERT_DEVICE_ROUTING=1`: pin every expert in host memory
-/// and route decode on the device (#425).
+/// Pin every expert in host memory and route decode on the device
+/// (#425): what the native engine needs (`NEURON_EXPERT_DEVICE_ROUTING=0`
+/// for the host-routed path).
 fn device_routing_enabled() -> bool {
-    std::env::var("NEURON_EXPERT_DEVICE_ROUTING").is_ok_and(|v| v == "1")
+    super::engine_choice("NEURON_EXPERT_DEVICE_ROUTING", true)
 }
 
 /// Per-layer timing, from `NEURON_EXPERT_TIMING`.
@@ -1302,7 +1303,7 @@ impl GgufExpertSource {
             if ptr.is_null() {
                 candle_core::bail!(
                     "cannot pin {bytes} bytes of host memory for the expert store \
-                     (raise LimitMEMLOCK, or unset NEURON_EXPERT_DEVICE_ROUTING)"
+                     (raise LimitMEMLOCK, or set NEURON_EXPERT_DEVICE_ROUTING=0)"
                 );
             }
             // SAFETY: as allocated just above.
@@ -1497,10 +1498,9 @@ impl GgufExpertSource {
     /// Needs device routing, whose pinned host store the experts the
     /// tier does not hold are streamed from.
     pub fn prefill_layer(&self, layer: usize) -> Result<PrefillLayer> {
-        let routing = self
-            .routing
-            .as_ref()
-            .context("the native prefill needs NEURON_EXPERT_DEVICE_ROUTING=1")?;
+        let routing = self.routing.as_ref().context(
+            "the native prefill needs device routing (NEURON_EXPERT_DEVICE_ROUTING=0 turns it off)",
+        )?;
         let l = self.layers.get(layer).context("no such expert layer")?;
         if let Some(cache) = &self.cache {
             // A refilled expert is readable once its copy has landed.

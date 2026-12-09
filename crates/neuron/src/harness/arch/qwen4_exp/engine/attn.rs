@@ -774,7 +774,9 @@ pub fn shapes(cfg: &super::super::config::TextConfig, max_len: usize) -> Result<
         // SAFETY: a pure function of the compiled geometry.
         cap: unsafe { ffi::neuron_qsa_cap() } as usize,
         rope_delta: 0,
-        kv_int8: std::env::var("NEURON_KV_INT8").is_ok_and(|v| v == "1"),
+        // Int8 with a scale per 64 values (#423): faster prompts and less
+        // memory, and as accurate on retrieval at 16k and 31k tokens.
+        kv_int8: crate::harness::arch::qwen4_exp::engine_choice("NEURON_KV_INT8", true),
     };
     ensure!(
         a.index_dim == 128

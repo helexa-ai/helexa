@@ -19,7 +19,8 @@ use crate::harness::candle::ModelArch;
 #[cfg(feature = "cuda")]
 use crate::harness::device_worker::jobs::TpHandle;
 use crate::harness::device_worker::jobs::{
-    ArchHandle, AudioHandle, DecisionHandle, DenseLoad, ImageHandle, ImageInput, Job, KvSnapshotId,
+    ArchHandle, AudioHandle, DecisionHandle, DenseLoad, ExpertLoad, ImageHandle, ImageInput, Job,
+    KvSnapshotId,
 };
 use crate::harness::image::ZImagePipeline;
 #[cfg(feature = "cuda")]
@@ -159,7 +160,7 @@ pub(crate) fn run(device_index: u32, rx: Receiver<Job>, poisoned: Arc<AtomicBool
                 model_id,
                 quant,
                 isq_cache,
-                experts_on_host,
+                experts,
                 reply,
             } => {
                 let result = load_dense_inner(
@@ -169,17 +170,21 @@ pub(crate) fn run(device_index: u32, rx: Receiver<Job>, poisoned: Arc<AtomicBool
                     &model_id,
                     quant,
                     isq_cache.as_ref(),
-                    experts_on_host,
+                    &experts,
                 )
                 .map(|arch| {
                     // Ask the model, once, while it is still in
                     // hand. See `DenseLoad`.
                     let supports_kv_snapshot = arch.supports_kv_snapshot();
+                    let supports_batched_decode = arch.supports_batched_decode();
+                    let prefill_chunk = arch.prefill_chunk();
                     let sequence_cap = arch.sequence_cap();
                     let handle = insert_arch(&mut state, Box::new(arch));
                     DenseLoad {
                         handle,
                         supports_kv_snapshot,
+                        supports_batched_decode,
+                        prefill_chunk,
                         sequence_cap,
                     }
                 });
@@ -915,7 +920,8 @@ pub(crate) fn run(device_index: u32, rx: Receiver<Job>, poisoned: Arc<AtomicBool
 
 /// `NEURON_CUDA_EVENT_TRACKING=0` turns cudarc's cross-stream event
 /// tracking off for the worker's context. On by default until measured
-/// across the fleet's models.
+/// across the fleet's models; the qwen4_exp native engine turns it off
+/// for its own buffers whatever this says.
 #[cfg(feature = "cuda")]
 fn cuda_event_tracking() -> bool {
     std::env::var("NEURON_CUDA_EVENT_TRACKING").map_or(true, |v| v != "0")
@@ -1335,8 +1341,9 @@ fn load_dense_inner(
     model_id: &str,
     quant: Option<candle_core::quantized::GgmlDType>,
     isq_cache: Option<&crate::harness::isq_cache::IsqCache>,
-    experts_on_host: bool,
+    experts: &ExpertLoad,
 ) -> anyhow::Result<ModelArch> {
+    let (experts_on_host, engine_gguf) = (experts.on_host, experts.gguf.as_deref());
     use anyhow::Context;
     use candle_core::DType;
     use candle_nn::VarBuilder;
@@ -1475,18 +1482,14 @@ fn load_dense_inner(
             let tier_budget = crate::harness::arch::qwen3_5::expert_tier::configured_budget_mb()
                 .filter(|_| experts_on_host);
             let (external_experts, native_experts) =
-                native_expert_source(&cfg, device, experts_on_host, tier_budget)?;
-            let dense_source = native_dense_source(&cfg, device, external_experts.is_some())?;
+                native_expert_source(&cfg, device, experts_on_host, tier_budget, engine_gguf)?;
+            let dense_source =
+                native_dense_source(&cfg, device, external_experts.is_some(), engine_gguf)?;
             let dense = native_dense_dyn(&dense_source);
             // The GGUF that serves the dense projections serves PLE's
             // n-gram table too: 27 GB of IQ4_NL on the model's disk rather
             // than the checkpoint's 102 GB of BF16.
-            let ngram_gguf = dense_source
-                .is_some()
-                .then(|| {
-                    std::env::var_os("NEURON_STRATA_EXPERT_GGUF").map(std::path::PathBuf::from)
-                })
-                .flatten();
+            let ngram_gguf = engine_gguf.filter(|_| dense_source.is_some());
             let expert_tier = tier_budget
                 .filter(|_| external_experts.is_none())
                 .map(|mb| {
@@ -1509,7 +1512,7 @@ fn load_dense_inner(
                     expert_tier,
                     external_experts,
                     dense,
-                    ngram_gguf: ngram_gguf.as_deref(),
+                    ngram_gguf,
                     // Host residency (#318) is what makes a model whose
                     // experts exceed VRAM loadable; everything else in
                     // the model still lands on the device.
@@ -1536,6 +1539,7 @@ fn load_dense_inner(
                     device,
                     native_experts,
                     dense_source,
+                    engine_gguf,
                     &mut ledger,
                 )?;
                 // Last, so a cache sized from free memory sees what the
@@ -1623,6 +1627,7 @@ fn native_expert_source(
     device: &candle_core::Device,
     experts_on_host: bool,
     tier_budget_mb: Option<u64>,
+    gguf: Option<&std::path::Path>,
 ) -> anyhow::Result<(
     ExternalExperts,
     Option<std::sync::Arc<crate::harness::arch::qwen4_exp::native_experts::GgufExpertSource>>,
@@ -1630,8 +1635,7 @@ fn native_expert_source(
     use crate::harness::arch::qwen4_exp::native_experts::{
         CacheSize, GgufExpertSource, NativeExpertFactory,
     };
-    let Some(path) = std::env::var_os("NEURON_STRATA_EXPERT_GGUF").filter(|_| experts_on_host)
-    else {
+    let Some(path) = gguf.filter(|_| experts_on_host) else {
         return Ok((None, None));
     };
     // A budget the operator named is kept (an A/B instrument). Without
@@ -1639,7 +1643,7 @@ fn native_expert_source(
     // the card has left, since its prompt path borrows from the cache
     // what a prompt needs (#433). Anything else has no cache: candle's
     // prompt path would need the memory the cache took.
-    let env_is = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
+    use crate::harness::arch::qwen4_exp::engine_choice;
     let size = match tier_budget_mb {
         Some(mb) => CacheSize::Fixed(mb),
         None if [
@@ -1649,7 +1653,7 @@ fn native_expert_source(
             "NEURON_EXPERT_DEVICE_ROUTING",
         ]
         .iter()
-        .all(|k| env_is(k)) =>
+        .all(|k| engine_choice(k, true)) =>
         {
             CacheSize::Free
         }
@@ -1657,7 +1661,7 @@ fn native_expert_source(
     };
     let text = &cfg.text_config;
     let source = GgufExpertSource::open(
-        std::path::Path::new(&path),
+        path,
         device,
         text.num_hidden_layers,
         text.num_experts,
@@ -1672,8 +1676,8 @@ fn native_expert_source(
     ))
 }
 
-/// With `NEURON_NATIVE_DECODE=1` and native experts that route on the
-/// device, attaches the native decode engine (#427): decode tokens then
+/// With native experts that route on the device, attaches the native
+/// decode engine (#427; `NEURON_NATIVE_DECODE=0` keeps candle's): decode tokens then
 /// run on it, as captured graphs, after candle's prefill. Its attention
 /// caches hold `NEURON_ENGINE_MAX_LEN` positions (default: the prompt cap
 /// plus 8,192); a longer sequence returns to candle.
@@ -1686,12 +1690,13 @@ fn attach_native_decoder(
         std::sync::Arc<crate::harness::arch::qwen4_exp::native_experts::GgufExpertSource>,
     >,
     dense: DenseSource,
+    gguf: Option<&std::path::Path>,
     ledger: &mut VramLedger,
 ) -> anyhow::Result<()> {
     use crate::harness::arch::qwen4_exp::engine::{decoder::NativeDecoder, weights::Gguf};
-    let enabled = std::env::var("NEURON_NATIVE_DECODE").is_ok_and(|v| v == "1");
-    let (Some(experts), Some(path)) = (experts, std::env::var_os("NEURON_STRATA_EXPERT_GGUF"))
-    else {
+    use crate::harness::arch::qwen4_exp::engine_choice;
+    let enabled = engine_choice("NEURON_NATIVE_DECODE", true);
+    let (Some(experts), Some(path)) = (experts, gguf) else {
         return Ok(());
     };
     if !enabled {
@@ -1712,11 +1717,20 @@ fn attach_native_decoder(
     // pool of its own and uploads its own copy of what it would have
     // shared (1.5 GB more at load, gone with the layers), and candle's
     // pool is left with nothing to keep.
-    let native_only = std::env::var("NEURON_NATIVE_ONLY").is_ok_and(|v| v == "1");
+    // The engine orders its own streams (its copies, refills and peer
+    // traffic wait on events it records), and captures its decode step
+    // as a graph, which cudarc's per-buffer events would break: a
+    // capture may not record them (CUDA status 901 on the first step).
+    // Buffers made from here on are the engine's and go untracked;
+    // whatever was made before keeps its tracking.
+    // SAFETY: every buffer made after this is the engine's, and the
+    // engine synchronizes its streams itself.
+    unsafe { device.as_cuda_device()?.disable_event_tracking() };
+    let native_only = engine_choice("NEURON_NATIVE_ONLY", true);
     if native_only {
         crate::harness::arch::qwen4_exp::native_experts::use_fresh_pool(device.as_cuda_device()?)?;
     }
-    let mut gguf = Gguf::open(std::path::Path::new(&path), device.as_cuda_device()?)?;
+    let mut gguf = Gguf::open(path, device.as_cuda_device()?)?;
     if let Some(dense) = dense.as_ref().filter(|_| !native_only) {
         gguf = gguf.sharing(dense.clone());
     }
@@ -1736,10 +1750,10 @@ fn attach_native_decoder(
     );
     // The engine as the only path (#430): candle's layers, and the
     // weights only they read, are released.
-    if std::env::var("NEURON_NATIVE_ONLY").is_ok_and(|v| v == "1") {
+    if native_only {
         model
             .release_candle_layers()
-            .context("NEURON_NATIVE_ONLY")?;
+            .context("release candle's layers")?;
         tracing::info!(
             max_len,
             "candle's decoder layers released: the native engine is the only path (#430)"
@@ -1796,12 +1810,13 @@ fn native_expert_source(
     _device: &candle_core::Device,
     _experts_on_host: bool,
     _tier_budget_mb: Option<u64>,
+    _gguf: Option<&std::path::Path>,
 ) -> anyhow::Result<(ExternalExperts, ())> {
     Ok((None, ()))
 }
 
-/// The GGUF's quantized dense weights, when `NEURON_STRATA_DENSE=1`
-/// and the experts already come from that GGUF.
+/// The GGUF's quantized dense weights, when the experts already come
+/// from that GGUF (`NEURON_STRATA_DENSE=0` keeps the checkpoint's).
 #[cfg(feature = "strata-kernels")]
 type DenseSource =
     Option<std::sync::Arc<crate::harness::arch::qwen4_exp::gguf_dense::GgufDenseSource>>;
@@ -1830,13 +1845,12 @@ fn native_dense_source(
     cfg: &crate::harness::arch::qwen4_exp::config::Config,
     device: &candle_core::Device,
     native_experts: bool,
+    gguf: Option<&std::path::Path>,
 ) -> anyhow::Result<DenseSource> {
     use crate::harness::arch::qwen4_exp::gguf_dense::{GgufDenseSource, Heads};
     let text = &cfg.text_config;
-    let enabled = std::env::var("NEURON_STRATA_DENSE").is_ok_and(|v| v == "1");
-    let Some(path) =
-        std::env::var_os("NEURON_STRATA_EXPERT_GGUF").filter(|_| enabled && native_experts)
-    else {
+    let enabled = crate::harness::arch::qwen4_exp::engine_choice("NEURON_STRATA_DENSE", true);
+    let Some(path) = gguf.filter(|_| enabled && native_experts) else {
         return Ok(None);
     };
     let heads = Heads {
@@ -1845,7 +1859,7 @@ fn native_dense_source(
         head_dim: text.linear_value_head_dim,
     };
     let key_dim = text.linear_num_key_heads * text.linear_key_head_dim;
-    let source = GgufDenseSource::open(std::path::Path::new(&path), device, heads, key_dim)?;
+    let source = GgufDenseSource::open(path, device, heads, key_dim)?;
     Ok(Some(std::sync::Arc::new(source)))
 }
 
@@ -1854,6 +1868,7 @@ fn native_dense_source(
     _cfg: &crate::harness::arch::qwen4_exp::config::Config,
     _device: &candle_core::Device,
     _native_experts: bool,
+    _gguf: Option<&std::path::Path>,
 ) -> anyhow::Result<DenseSource> {
     Ok(None)
 }
@@ -2488,10 +2503,12 @@ fn forward_logits_with_images(
         )?);
     }
 
-    let chunk_size = crate::harness::candle::prefill_chunk_tokens();
     let arch = state.models.get_mut(&handle).ok_or_else(|| {
         anyhow::anyhow!("ForwardLogitsWithImages: no model for handle {}", handle.0)
     })?;
+    let chunk_size = arch
+        .prefill_chunk()
+        .unwrap_or_else(crate::harness::candle::prefill_chunk_tokens);
 
     // Chunked image prefill (#18): encode once, walk the prompt in
     // `chunk_size` windows splicing per-chunk image-pad rows — parity
@@ -2769,7 +2786,7 @@ mod tests {
                 model_type,
                 None,
                 None,
-                false,
+                &ExpertLoad::default(),
             ) {
                 Ok(_) => panic!("a bare config must not build a model"),
                 Err(e) => format!("{e:#}"),

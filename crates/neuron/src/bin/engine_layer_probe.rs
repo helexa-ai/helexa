@@ -12,8 +12,8 @@
 //! output bit for bit.
 //!
 //! `gdn` (default) runs the mixer half of linear-attention layer `LAYER`
-//! (default 0); `moe` runs the MoE half of any layer, and needs
-//! `NEURON_EXPERT_DEVICE_ROUTING=1` (it pins every expert in host memory);
+//! (default 0); `moe` runs the MoE half of any layer, with device routing (it pins
+//! every expert in host memory);
 //! `attn` runs the mixer half of full-attention layer `LAYER` (3, 7, ...),
 //! the context growing by one each step.
 //! Either runs for `STEPS` decode tokens (default 8), carrying state, through both paths
@@ -368,8 +368,8 @@ fn run_moe(
     };
     use std::sync::Arc;
 
-    if std::env::var("NEURON_EXPERT_DEVICE_ROUTING").as_deref() != Ok("1") {
-        bail!("the moe probe needs NEURON_EXPERT_DEVICE_ROUTING=1");
+    if !neuron::harness::arch::qwen4_exp::engine_choice("NEURON_EXPERT_DEVICE_ROUTING", true) {
+        bail!("the moe probe needs device routing (NEURON_EXPERT_DEVICE_ROUTING=0 is set)");
     }
     let cuda = device.as_cuda_device()?.clone();
     let shapes = gdn::shapes(text)?;
@@ -515,8 +515,8 @@ fn run_moe_prefill(
     };
     use std::sync::Arc;
 
-    if std::env::var("NEURON_EXPERT_DEVICE_ROUTING").as_deref() != Ok("1") {
-        bail!("the moe-prefill probe needs NEURON_EXPERT_DEVICE_ROUTING=1");
+    if !neuron::harness::arch::qwen4_exp::engine_choice("NEURON_EXPERT_DEVICE_ROUTING", true) {
+        bail!("the moe-prefill probe needs device routing (NEURON_EXPERT_DEVICE_ROUTING=0 is set)");
     }
     let cuda = device.as_cuda_device()?.clone();
     let shapes = gdn::shapes(text)?;

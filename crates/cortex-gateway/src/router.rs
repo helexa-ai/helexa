@@ -671,6 +671,7 @@ async fn profile_to_spec(
         // depends on its VRAM, and cortex routes to several. The neuron
         // decides from its own config.
         expert_residency: None,
+        gguf: None,
         max_in_flight: None,
         // Like expert residency, how many cards carry a copy is the
         // host's decision (#397).

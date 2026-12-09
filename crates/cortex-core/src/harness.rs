@@ -196,6 +196,19 @@ pub struct ModelSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expert_residency: Option<ExpertResidency>,
 
+    /// A GGUF of the same model whose quantised weights a native engine
+    /// serves from (#433): the path of its first shard. For `qwen4_exp`
+    /// this is what turns on Strata's kernels: the routed experts are
+    /// read from it into pinned host memory, the dense projections and
+    /// the n-gram table from it rather than the checkpoint, and decode
+    /// and prompts run on the native engine. How that engine uses the
+    /// card is planned at load, from the card; nothing else needs saying.
+    ///
+    /// It names weights, like `model_id`, rather than tuning anything:
+    /// the checkpoint is still where the architecture comes from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gguf: Option<String>,
+
     /// Concurrent running requests for *this* model, overriding the
     /// host's `[harness.candle.admission] max_in_flight`.
     ///

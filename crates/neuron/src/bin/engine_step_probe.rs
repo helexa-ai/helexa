@@ -2,7 +2,7 @@
 //! model, on the real checkpoint and GGUF.
 //!
 //! ```sh
-//! NEURON_EXPERT_DEVICE_ROUTING=1 neuron-engine-step-probe GGUF_FIRST_SHARD HF_SNAPSHOT_DIR [STEPS]
+//! neuron-engine-step-probe GGUF_FIRST_SHARD HF_SNAPSHOT_DIR [STEPS]
 //! ```
 //!
 //! Decodes a fixed token sequence from position 0 through both, one token
@@ -80,8 +80,8 @@ fn main() -> Result<()> {
             args[0]
         );
     }
-    if std::env::var("NEURON_EXPERT_DEVICE_ROUTING").as_deref() != Ok("1") {
-        bail!("needs NEURON_EXPERT_DEVICE_ROUTING=1");
+    if !neuron::harness::arch::qwen4_exp::engine_choice("NEURON_EXPERT_DEVICE_ROUTING", true) {
+        bail!("needs device routing (NEURON_EXPERT_DEVICE_ROUTING=0 is set)");
     }
     let (gguf_path, hf) = (Path::new(&args[1]), Path::new(&args[2]));
     let steps: usize = args.get(3).map_or(Ok(16), |v| v.parse())?;

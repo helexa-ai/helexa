@@ -26,6 +26,11 @@ Restart=on-failure
 RestartSec=5
 User=neuron
 Group=neuron
+# A sparse model too large for its cards keeps its routed experts in
+# page-locked host memory (qwen4_exp: 55 GiB), which the cards read over
+# the bus. The default locked-memory limit (8 MiB) refuses that, so a
+# host would need it raised by hand before the model loads at all.
+LimitMEMLOCK=infinity
 # /var/lib/neuron is the neuron user's $HOME — hf-hub writes its
 # default cache there (~/.cache/huggingface/hub). Without this directive
 # systemd doesn't create the directory and hf-hub downloads fail with

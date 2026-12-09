@@ -1265,7 +1265,7 @@ mod tests {
                 "qwen3_next-tiny".into(),
                 None,
                 None,
-                false,
+                Default::default(),
             )
             .await
             .expect("load fixture")
