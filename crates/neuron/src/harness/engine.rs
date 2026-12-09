@@ -37,9 +37,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::sampler::Sampler;
 use anyhow::Result;
 use candle_core::{Device, Tensor};
-use candle_transformers::generation::LogitsProcessor;
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
 
@@ -470,7 +470,7 @@ struct Slot {
     next_token: u32,
     max_new: usize,
     eos_id: Option<u32>,
-    lp: LogitsProcessor,
+    lp: Sampler,
     /// The slot's resolved sampling (#272). Held per-slot because the
     /// repetition penalty and its window are per-request knobs, and
     /// slots in one batch can carry different ones.
@@ -804,7 +804,7 @@ async fn prefill_join(
         span,
     } = req;
 
-    let mut lp = LogitsProcessor::from_sampling(sampling.seed, sampling.to_sampling());
+    let mut lp = Sampler::from_sampling(sampling.seed, sampling.to_sampling());
     // Built before prefill's first sample so a prompt that opens the
     // think block is governed from its very first token (#223).
     let mut governor = crate::harness::reasoning_budget::ReasoningGovernor::new(
