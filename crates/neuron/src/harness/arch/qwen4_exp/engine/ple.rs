@@ -109,10 +109,6 @@ impl PleNative {
         let device = gguf.device().clone();
         let (n_embd, wide) = (s.n_embd, s.n_embd * s.hc);
         let name = |t: &str| format!("blk.{layer}.ple_{t}.weight");
-        let row_bytes = |ty: u32, n: u64| -> usize {
-            // SAFETY: a pure function of its arguments.
-            unsafe { ffi::neuron_strata_row_bytes(ty as i32, n as i64) }
-        };
         // The kernels read Q8_0: Flash-Next's GGUF stores these as
         // Q8_0, Qwen4-35B-A3B's as BF16, quantized here at load.
         let key_w = gguf.upload_q8_0(&name("key"))?;

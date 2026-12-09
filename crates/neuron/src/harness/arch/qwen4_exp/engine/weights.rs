@@ -197,7 +197,10 @@ mod device {
     use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr};
     use memmap2::Mmap;
 
-    use super::{GGML_BF16, GGML_F16, GGML_F32, f32_to_bf16, f32_to_f16, tensor_bytes, to_f32};
+    use super::{
+        GGML_BF16, GGML_F16, GGML_F32, GGML_Q8_0, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_VALUES, f32_to_bf16,
+        f32_to_f16, f32_to_q8_0, tensor_bytes, to_f32,
+    };
     use crate::cuda::strata as ffi;
     use crate::harness::arch::qwen4_exp::gguf_dense::GgufDenseSource;
     use crate::harness::arch::qwen4_exp::gguf_index::{GgufIndex, GgufTensor};
