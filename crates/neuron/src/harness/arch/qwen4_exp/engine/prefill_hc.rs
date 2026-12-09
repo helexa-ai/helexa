@@ -33,11 +33,6 @@ fn address<T>(slice: &CudaSlice<T>) -> u64 {
 /// mix: Strata's threshold, where cuBLAS changes kernels.
 const UPMIX_MIN_T: usize = 33;
 
-/// The widths Strata's prompt kernels are built for.
-const N_EMBD: usize = 2560;
-const HC: usize = 4;
-const HC_LR: usize = 320;
-
 /// The address of `w` in BF16: `w` itself, or for a Q8_0 `w` the BF16
 /// values in `scratch` (`w`'s size), dequantized on `stream` first.
 fn bf16_view(w: &DeviceTensor, scratch: &CudaSlice<u16>, stream: *mut c_void) -> Result<u64> {
@@ -105,10 +100,13 @@ pub struct ChunkHc {
 
 impl ChunkHc {
     pub fn new(device: &CudaDevice, s: &GdnShapes, cap: usize) -> Result<Self> {
+        let built = ffi::current_geometry().dims();
         ensure!(
-            (s.n_embd, s.hc, s.hc_lr) == (N_EMBD, HC, HC_LR),
-            "the prompt kernels are built for n_embd {N_EMBD}, hc {HC}/{HC_LR}; \
-             this model has {s:?}"
+            (s.n_embd, s.hc, s.hc_lr) == (built.hidden, built.hc, built.hc_lr),
+            "the prompt kernels in use are built for n_embd {}, hc {}/{}; this model has {s:?}",
+            built.hidden,
+            built.hc,
+            built.hc_lr
         );
         let wide = s.hc * s.n_embd;
         let n = s.n_embd;

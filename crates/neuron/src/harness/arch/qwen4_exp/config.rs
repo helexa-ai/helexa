@@ -311,40 +311,86 @@ pub enum Geometry {
     Q4Lite,
 }
 
+/// The dimensions a kernel set is compiled with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelDims {
+    pub hidden: usize,
+    pub layers: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub k_heads: usize,
+    pub v_heads: usize,
+    pub v_head_dim: usize,
+    pub experts: usize,
+    pub top_k: usize,
+    pub ff: usize,
+    pub shared_ff: usize,
+    pub hc: usize,
+    pub hc_lr: usize,
+}
+
 impl Geometry {
     const ALL: [Geometry; 2] = [Geometry::FlashNext, Geometry::Q4Lite];
 
-    /// The dimensions this set was compiled with, in the order
-    /// [`TextConfig::kernel_dims`] reports a config's.
-    const fn dims(self) -> [usize; 14] {
-        // hidden, layers, heads, kv heads, head dim, gdn k heads, gdn v
-        // heads, gdn head dim, experts, top-k, expert ff, shared ff,
-        // hc count, hc low rank
+    /// The dimensions this set was compiled with
+    /// (`vendor/strata/engine/include/strata/core/geometries`).
+    pub const fn dims(self) -> KernelDims {
         match self {
-            Geometry::FlashNext => [2560, 48, 24, 2, 256, 16, 48, 128, 512, 10, 640, 640, 4, 320],
-            Geometry::Q4Lite => [2048, 40, 16, 2, 256, 16, 32, 128, 256, 8, 512, 512, 4, 256],
+            Geometry::FlashNext => KernelDims {
+                hidden: 2560,
+                layers: 48,
+                heads: 24,
+                kv_heads: 2,
+                head_dim: 256,
+                k_heads: 16,
+                v_heads: 48,
+                v_head_dim: 128,
+                experts: 512,
+                top_k: 10,
+                ff: 640,
+                shared_ff: 640,
+                hc: 4,
+                hc_lr: 320,
+            },
+            Geometry::Q4Lite => KernelDims {
+                hidden: 2048,
+                layers: 40,
+                heads: 16,
+                kv_heads: 2,
+                head_dim: 256,
+                k_heads: 16,
+                v_heads: 32,
+                v_head_dim: 128,
+                experts: 256,
+                top_k: 8,
+                ff: 512,
+                shared_ff: 512,
+                hc: 4,
+                hc_lr: 256,
+            },
         }
     }
 }
 
 impl TextConfig {
-    fn kernel_dims(&self) -> [usize; 14] {
-        [
-            self.hidden_size,
-            self.num_hidden_layers,
-            self.num_attention_heads,
-            self.num_key_value_heads,
-            self.head_dim,
-            self.linear_num_key_heads,
-            self.linear_num_value_heads,
-            self.linear_value_head_dim,
-            self.num_experts,
-            self.num_experts_per_tok,
-            self.moe_intermediate_size,
-            self.shared_expert_intermediate_size,
-            self.hc_count,
-            self.hc_lowrank,
-        ]
+    fn kernel_dims(&self) -> KernelDims {
+        KernelDims {
+            hidden: self.hidden_size,
+            layers: self.num_hidden_layers,
+            heads: self.num_attention_heads,
+            kv_heads: self.num_key_value_heads,
+            head_dim: self.head_dim,
+            k_heads: self.linear_num_key_heads,
+            v_heads: self.linear_num_value_heads,
+            v_head_dim: self.linear_value_head_dim,
+            experts: self.num_experts,
+            top_k: self.num_experts_per_tok,
+            ff: self.moe_intermediate_size,
+            shared_ff: self.shared_expert_intermediate_size,
+            hc: self.hc_count,
+            hc_lr: self.hc_lowrank,
+        }
     }
 
     /// The native kernel set whose compiled shape is exactly this

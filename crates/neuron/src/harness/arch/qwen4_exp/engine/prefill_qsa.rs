@@ -39,9 +39,6 @@ fn address(buf: &impl DevAddr) -> u64 {
 }
 
 /// The geometry Strata's prompt attention is built for.
-const HEADS: usize = 24;
-const KV_HEADS: usize = 2;
-const HEAD_DIM: usize = 256;
 const N_ROT: usize = 64;
 const INDEX_DIM: usize = 128;
 /// Queries per selection launch (upstream's batch).
@@ -94,11 +91,21 @@ impl PrefillQsa {
         cap: usize,
         shared: &mut Carve,
     ) -> Result<Self> {
+        let built = ffi::current_geometry().dims();
         ensure!(
             (a.heads, a.kv_heads, a.head_dim, a.n_rot, a.index_dim)
-                == (HEADS, KV_HEADS, HEAD_DIM, N_ROT, INDEX_DIM),
-            "the prompt attention is built for {HEADS}/{KV_HEADS} heads of {HEAD_DIM} \
-             ({N_ROT} rotated), indexer keys of {INDEX_DIM}; this model has {a:?}"
+                == (
+                    built.heads,
+                    built.kv_heads,
+                    built.head_dim,
+                    N_ROT,
+                    INDEX_DIM
+                ),
+            "the prompt attention in use is built for {}/{} heads of {} \
+             ({N_ROT} rotated), indexer keys of {INDEX_DIM}; this model has {a:?}",
+            built.heads,
+            built.kv_heads,
+            built.head_dim
         );
         let n = s.n_embd;
         let (qw, kvw) = (a.q_width(), a.kv_width());

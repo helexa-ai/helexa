@@ -27,10 +27,6 @@ fn address(buf: &impl DevAddr) -> u64 {
     buf.dev_addr()
 }
 
-/// The heads Strata's prompt kernels are built for.
-const K_HEADS: usize = 16;
-const V_HEADS: usize = 48;
-
 impl GdnWeights {
     pub(crate) fn hc(&self) -> HcWeights<'_> {
         HcWeights {
@@ -61,9 +57,12 @@ impl PrefillGdn {
     /// Buffers for chunks of up to `cap` tokens; the large ones from
     /// `shared`, which the full-attention layers' carve too.
     pub fn new(device: &CudaDevice, s: &GdnShapes, cap: usize, shared: &mut Carve) -> Result<Self> {
+        let built = ffi::current_geometry().dims();
         ensure!(
-            (s.k_heads, s.v_heads) == (K_HEADS, V_HEADS),
-            "the prompt kernels are built for {K_HEADS}/{V_HEADS} heads; this model has {s:?}"
+            (s.k_heads, s.v_heads) == (built.k_heads, built.v_heads),
+            "the prompt kernels in use are built for {}/{} heads; this model has {s:?}",
+            built.k_heads,
+            built.v_heads
         );
         let (c, v, n) = (s.channels(), s.value(), s.n_embd);
         Ok(Self {

@@ -65,6 +65,8 @@ macro_rules! kernels {
         $(#[$meta:meta])*
         pub fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;
     )*) => {
+        // The C signatures, whatever their length.
+        #[allow(clippy::too_many_arguments)]
         mod flash_next_ffi {
             #[allow(unused_imports)]
             use super::*;
@@ -72,6 +74,8 @@ macro_rules! kernels {
                 $(pub fn $name($($arg: $ty),*) $(-> $ret)?;)*
             }
         }
+        // The C signatures, whatever their length.
+        #[allow(clippy::too_many_arguments)]
         mod q4_lite_ffi {
             #[allow(unused_imports)]
             use super::*;
@@ -97,6 +101,8 @@ macro_rules! kernels {
             /// As the kernel entry point it forwards to, in the current
             /// geometry's set ([`enter`]).
             #[inline]
+            // The C signature's arguments, however many.
+            #[allow(clippy::too_many_arguments)]
             pub unsafe fn $name($($arg: $ty),*) $(-> $ret)? {
                 // SAFETY: the caller's obligations are the entry point's.
                 unsafe { (kernels(current_geometry()).$name)($($arg),*) }
@@ -440,10 +446,12 @@ kernels! {
         n_out: i64,
         stream: *mut c_void,
     ) -> i32;
-    pub fn neuron_router_top10(
+    pub fn neuron_router_topk(
         logits: *const f32,
         ids: *mut i32,
         weights: *mut f32,
+        n_expert: i32,
+        k: i32,
         stream: *mut c_void,
     ) -> i32;
     pub fn neuron_moe_combine(
