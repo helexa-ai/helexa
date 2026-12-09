@@ -110,6 +110,16 @@ unsafe extern "C" {
     ) -> *mut c_void;
     /// Free memory on `device` in bytes, 0 on error.
     pub fn neuron_peer_free_bytes(device: i32) -> usize;
+    /// The number of CUDA devices, 0 on error. Creates no context.
+    pub fn neuron_device_count() -> i32;
+    /// `device`'s compute capability and total memory, without creating
+    /// a context. Returns the CUDA status.
+    pub fn neuron_device_props(
+        device: i32,
+        major: *mut i32,
+        minor: *mut i32,
+        total: *mut usize,
+    ) -> i32;
     /// Copies `n` experts of `layer` from its pinned store at `host_base`
     /// onto the peer, once per layer. Returns the CUDA status (-1: bad
     /// arguments).

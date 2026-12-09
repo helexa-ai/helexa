@@ -556,21 +556,62 @@ impl Drop for Peer {
     }
 }
 
-/// `NEURON_EXPERT_PEER_DEVICE`: the CUDA ordinal of a second card to hold
-/// experts on.
-fn peer_device() -> Option<usize> {
-    std::env::var("NEURON_EXPERT_PEER_DEVICE")
-        .ok()
-        .and_then(|v| v.parse().ok())
+/// The card to hold a peer expert tier on, beside `primary`: the other
+/// card of the same compute capability with the most room after keeping
+/// its reserve free, when that room is worth a tier
+/// ([`super::tier_policy::choose_peer`]). `NEURON_EXPERT_PEER_DEVICE`
+/// names one instead, or `none` turns the tier off; both are A/B
+/// overrides. `Err` carries the reason there is none, for the log.
+fn peer_device(primary: usize) -> Result<usize, String> {
+    match std::env::var("NEURON_EXPERT_PEER_DEVICE").ok().as_deref() {
+        Some("none" | "off" | "-1") => return Err("turned off".into()),
+        Some(v) => return v.parse().map_err(|_| format!("cannot parse {v:?}")),
+        None => {}
+    }
+    let props = |device: usize| {
+        let (mut major, mut minor, mut total) = (0, 0, 0usize);
+        // SAFETY: three out-pointers to locals; the query makes no context.
+        let status =
+            unsafe { ffi::neuron_device_props(device as i32, &mut major, &mut minor, &mut total) };
+        (status == 0).then_some(((major, minor), total as u64))
+    };
+    // SAFETY: a plain device count.
+    let count = unsafe { ffi::neuron_device_count() }.max(0) as usize;
+    let Some((arch, _)) = props(primary) else {
+        return Err("cannot query the primary card".into());
+    };
+    // Kernels are built for one compute capability, so a card of another
+    // would fail on its first launch.
+    let candidates: Vec<_> = (0..count)
+        .filter(|&d| d != primary)
+        .filter_map(|d| {
+            props(d)
+                .filter(|(a, _)| *a == arch)
+                .map(|(_, total)| (d, total))
+        })
+        .map(|(ordinal, total)| super::tier_policy::PeerCandidate {
+            ordinal,
+            // SAFETY: a memory query on a card that exists; the shim
+            // restores this thread's device after it.
+            free: unsafe { ffi::neuron_peer_free_bytes(ordinal as i32) } as u64,
+            total,
+        })
+        .collect();
+    super::tier_policy::choose_peer(&candidates, peer_reserve()).ok_or_else(|| {
+        format!(
+            "no other card has room ({} of the same kind)",
+            candidates.len()
+        )
+    })
 }
 
-/// `NEURON_EXPERT_PEER_RESERVE_MB`: memory left free on the peer card
-/// (default 4096), for its context and anything else it serves.
-fn peer_reserve_mb() -> u64 {
+/// `NEURON_EXPERT_PEER_RESERVE_MB`: memory left free on the peer card in
+/// place of the fixed share ([`super::tier_policy::PEER_RESERVE_SHARE`]).
+fn peer_reserve() -> Option<u64> {
     std::env::var("NEURON_EXPERT_PEER_RESERVE_MB")
         .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(4096)
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|mb| mb << 20)
 }
 
 fn device_address<T: candle_core::cuda_backend::cudarc::driver::DeviceRepr + 'static>(
@@ -878,16 +919,15 @@ impl GgufExpertSource {
                 "VRAM expert cache filled"
             );
         }
-        if let Some(device) = peer_device() {
-            if self.routing.is_some() {
-                let ranked = self.cache.as_ref().map_or(&[][..], |c| &c.ranked[..]);
-                let peer = self.open_peer(device, ranked)?;
-                let _ = self.peer.set(peer);
-            } else {
-                tracing::warn!(
-                    device,
-                    "NEURON_EXPERT_PEER_DEVICE needs device routing; no peer tier"
-                );
+        if self.routing.is_some() {
+            let primary = self.device.cuda_stream().context().ordinal();
+            match peer_device(primary) {
+                Ok(device) => {
+                    let ranked = self.cache.as_ref().map_or(&[][..], |c| &c.ranked[..]);
+                    let peer = self.open_peer(device, ranked)?;
+                    let _ = self.peer.set(peer);
+                }
+                Err(why) => tracing::info!(primary, reason = %why, "no peer expert tier"),
             }
         }
         Ok(())
@@ -1424,7 +1464,22 @@ impl GgufExpertSource {
         };
         // SAFETY: a query on a device the open above has initialised.
         let free = unsafe { ffi::neuron_peer_free_bytes(device as i32) } as u64;
-        let budget = free.saturating_sub(peer_reserve_mb() << 20);
+        let card = super::tier_policy::PeerCandidate {
+            ordinal: device,
+            free,
+            total: {
+                let (mut major, mut minor, mut total) = (0, 0, 0usize);
+                // SAFETY: three out-pointers to locals.
+                unsafe {
+                    ffi::neuron_device_props(device as i32, &mut major, &mut minor, &mut total)
+                };
+                total as u64
+            },
+        };
+        let reserve = peer_reserve();
+        let reserve_mb =
+            reserve.unwrap_or(card.total / super::tier_policy::PEER_RESERVE_SHARE) >> 20;
+        let budget = super::tier_policy::peer_budget(&card, reserve);
         let primary: Vec<Vec<u32>> = match &self.cache {
             Some(cache) => (0..layers).map(|l| cache.held(l)).collect(),
             None => vec![Vec::new(); layers],
@@ -1487,7 +1542,7 @@ impl GgufExpertSource {
             held,
             gib = format!("{:.1}", bytes as f64 / (1u64 << 30) as f64),
             free_gib = format!("{:.1}", free as f64 / (1u64 << 30) as f64),
-            reserve_mb = peer_reserve_mb(),
+            reserve_mb,
             elapsed_ms = started.elapsed().as_millis() as u64,
             "peer expert tier filled; its experts decode there"
         );
