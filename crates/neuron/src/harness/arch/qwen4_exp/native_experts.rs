@@ -176,7 +176,7 @@ pub fn pool_high_water(device: &CudaDevice) -> candle_core::Result<(u64, u64)> {
     let dev = device.cuda_stream().context().cu_device();
     // SAFETY: reads and resets two u64 attributes of this device's pool.
     unsafe {
-        let pool = result::device::get_default_mem_pool(dev).map_err(candle_err)?;
+        let pool = result::device::get_mem_pool(dev).map_err(candle_err)?;
         let mut high = 0u64;
         let mut now = 0u64;
         result::mem_pool::get_attribute(
@@ -209,11 +209,37 @@ pub fn trim_default_pool(device: &CudaDevice) -> candle_core::Result<()> {
     let stream = device.cuda_stream();
     stream.synchronize().map_err(candle_err)?;
     let dev = stream.context().cu_device();
-    // SAFETY: queries and trims this device's default pool; the stream has
-    // finished, so no free is still pending.
+    // SAFETY: trims this device's default pool and the one allocations
+    // come from now ([`use_fresh_pool`]); the stream has finished, so no
+    // free is still pending.
     unsafe {
-        let pool = result::device::get_default_mem_pool(dev).map_err(candle_err)?;
-        result::mem_pool::trim_to(pool, 0).map_err(candle_err)?;
+        let default = result::device::get_default_mem_pool(dev).map_err(candle_err)?;
+        result::mem_pool::trim_to(default, 0).map_err(candle_err)?;
+        let current = result::device::get_mem_pool(dev).map_err(candle_err)?;
+        if current != default {
+            result::mem_pool::trim_to(current, 0).map_err(candle_err)?;
+        }
+    }
+    Ok(())
+}
+
+/// Points the device's stream-ordered allocations at a new pool, so
+/// what is allocated from here shares no chunk with what was allocated
+/// before (#433). The default pool keeps the earlier allocations and is
+/// trimmed as before; the new one lives as long as the process.
+pub fn use_fresh_pool(device: &CudaDevice) -> candle_core::Result<()> {
+    let stream = device.cuda_stream();
+    stream.synchronize().map_err(candle_err)?;
+    let ctx = stream.context();
+    // SAFETY: the props are zeroed (each field's "unset" value) but for a
+    // pinned allocation on this device.
+    unsafe {
+        let mut props: sys::CUmemPoolProps = std::mem::zeroed();
+        props.allocType = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
+        props.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
+        props.location.id = ctx.ordinal() as i32;
+        let pool = result::mem_pool::create(&props).map_err(candle_err)?;
+        result::device::set_mem_pool(ctx.cu_device(), pool).map_err(candle_err)?;
     }
     Ok(())
 }

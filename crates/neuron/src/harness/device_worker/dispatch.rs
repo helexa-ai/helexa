@@ -1094,13 +1094,23 @@ fn trim_device_pool(state: &DeviceWorkerState) {
             return;
         }
     };
-    if let Err(e) = unsafe { mem_pool::trim_to(pool, 0) } {
-        tracing::debug!(
-            device_index = state.device_index,
-            error = ?e,
-            "trim_device_pool: cuMemPoolTrimTo failed"
-        );
-        return;
+    // The pool allocations come from now, where that is not the
+    // default (the qwen4_exp engine's, #433), is trimmed as well.
+    let current = unsafe { device::get_mem_pool(dev) }.unwrap_or(pool);
+    let pools = if current == pool {
+        vec![pool]
+    } else {
+        vec![pool, current]
+    };
+    for pool in pools {
+        if let Err(e) = unsafe { mem_pool::trim_to(pool, 0) } {
+            tracing::debug!(
+                device_index = state.device_index,
+                error = ?e,
+                "trim_device_pool: cuMemPoolTrimTo failed"
+            );
+            return;
+        }
     }
     let (after_free, _) = match query_vram(state) {
         Ok(v) => v,
@@ -1134,7 +1144,9 @@ fn trace_device_pool(state: &DeviceWorkerState, job: &str, tokens: usize) {
     let Some(ctx) = state.ctx.as_ref() else {
         return;
     };
-    let Ok(pool) = (unsafe { device::get_default_mem_pool(ctx.cu_device()) }) else {
+    // The pool allocations come from now: the default, or one of the
+    // qwen4_exp engine's (#433).
+    let Ok(pool) = (unsafe { device::get_mem_pool(ctx.cu_device()) }) else {
         return;
     };
     let read = |attr: CUmemPool_attribute| -> u64 {
@@ -1690,8 +1702,22 @@ fn attach_native_decoder(
         .or_else(|| env_usize("NEURON_MAX_PROMPT_TOKENS").map(|n| n + 8192))
         .unwrap_or(24576);
     let started = std::time::Instant::now();
+    // When candle's layers are released after load, nothing of theirs
+    // may outlive them in the memory the engine keeps (#433). A pool
+    // returns memory only in whole chunks; candle loads layer by layer,
+    // so a weight the engine shared, or an engine buffer placed in a gap
+    // candle left, keeps one of candle's chunks, and the layers' memory
+    // around it, from ever being returned: 1.3 GB of a 5090, idle beside
+    // a cache that could have held it. So the engine allocates from a
+    // pool of its own and uploads its own copy of what it would have
+    // shared (1.5 GB more at load, gone with the layers), and candle's
+    // pool is left with nothing to keep.
+    let native_only = std::env::var("NEURON_NATIVE_ONLY").is_ok_and(|v| v == "1");
+    if native_only {
+        crate::harness::arch::qwen4_exp::native_experts::use_fresh_pool(device.as_cuda_device()?)?;
+    }
     let mut gguf = Gguf::open(std::path::Path::new(&path), device.as_cuda_device()?)?;
-    if let Some(dense) = &dense {
+    if let Some(dense) = dense.as_ref().filter(|_| !native_only) {
         gguf = gguf.sharing(dense.clone());
     }
     let shared = model.engine_shared_weights();
