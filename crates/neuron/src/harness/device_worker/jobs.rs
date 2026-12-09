@@ -26,6 +26,10 @@ pub struct ExpertLoad {
     pub on_host: bool,
     /// The GGUF a native engine serves from (#433): its first shard.
     pub gguf: Option<PathBuf>,
+    /// The engine serves the model alone, every weight but the vision
+    /// tower's from `gguf` (#429): the checkpoint was fetched for the
+    /// tower only, and candle's layers are never built.
+    pub alone: bool,
 }
 
 /// What a dense load hands back: the handle, plus what the arch it

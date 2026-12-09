@@ -149,8 +149,9 @@ pub struct Qwen4ExpForCausalLM {
     embed_tokens: Option<Embedding>,
     layers: Vec<DecoderLayer>,
     /// `hyper_connection_mixer` — `use_combine = false`, so it collapses
-    /// rather than scatters, and there is no final norm beside it.
-    mixer: HyperConnection,
+    /// rather than scatters, and there is no final norm beside it. `None`
+    /// in a model built from its GGUF, whose engine holds its own.
+    mixer: Option<HyperConnection>,
     /// `None` once the native engine, holding its own, is the only path.
     lm_head: Option<Proj>,
     ngram: Option<NGramEmbedding>,
@@ -398,8 +399,46 @@ impl Qwen4ExpForCausalLM {
         Ok(Self {
             embed_tokens: Some(embed_tokens),
             layers,
-            mixer,
+            mixer: Some(mixer),
             lm_head: Some(lm_head),
+            ngram,
+            rotary,
+            hc_count: text.hc_count,
+            geometry: text.geometry(),
+            device: device.clone(),
+            dtype,
+            mrope: None,
+            rope_delta: 0,
+            vision: None,
+            #[cfg(feature = "strata-kernels")]
+            native: None,
+            num_layers: text.num_hidden_layers,
+        })
+    }
+
+    /// The model for a native engine that serves it alone
+    /// ([`super::engine_alone`]): no candle layers, embedding, mixer or
+    /// head, since the engine reads all of those from `gguf`. What stays
+    /// on this side is what the engine asks of it: the rotary tables and
+    /// the n-gram gather, whose hashing constants and table are the
+    /// GGUF's too. The checkpoint is not read.
+    pub fn from_gguf(
+        cfg: &Config,
+        dtype: DType,
+        device: &Device,
+        gguf: &std::path::Path,
+    ) -> Result<Self> {
+        let text = &cfg.text_config;
+        let rotary = Arc::new(rotary_for(text, dtype, device)?);
+        let ngram = match text.ple_layers().first() {
+            Some(_) => Some(load_ngram_gguf(gguf, text, device)?),
+            None => None,
+        };
+        Ok(Self {
+            embed_tokens: None,
+            layers: Vec::new(),
+            mixer: None,
+            lm_head: None,
             ngram,
             rotary,
             hc_count: text.hc_count,
@@ -431,7 +470,7 @@ impl Qwen4ExpForCausalLM {
     /// what proves it agrees with the first.
     pub fn logits_all_positions(&mut self, input_ids: &Tensor, offset: usize) -> Result<Tensor> {
         let (_, h) = self.forward_inner(input_ids, offset)?;
-        let x = self.mixer.collapse(&h)?;
+        let x = self.mixer()?.collapse(&h)?;
         Ok(self.lm_head()?.forward(&x)?)
     }
 
@@ -610,6 +649,12 @@ impl Qwen4ExpForCausalLM {
             );
         }
         Ok(())
+    }
+
+    fn mixer(&self) -> Result<&HyperConnection> {
+        self.mixer
+            .as_ref()
+            .context("the output mixer is the native engine's in a model built from its GGUF")
     }
 
     fn lm_head(&self) -> Result<&Proj> {
@@ -1601,7 +1646,7 @@ impl Qwen4ExpForCausalLM {
         probe.mark("layers");
 
         // The mixer's hc_norm is the only normalisation before the head.
-        let x = self.mixer.collapse(&h)?;
+        let x = self.mixer()?.collapse(&h)?;
         // Only the last position, `(B, 1, vocab)` — the same contract
         // `qwen3_5` states and the harness relies on: `squeeze_to_vocab`
         // strips leading singleton dims and refuses anything else, so a
@@ -1859,17 +1904,7 @@ fn load_ngram(
     let vocab_sizes = int_vec(&ints, "ngram_heads_vocab_sizes", heads)?;
     let offsets = int_vec(&ints, "ngram_heads_offsets", heads)?;
 
-    // Total rows: the last head's offset plus its own vocab, rounded up
-    // the way the checkpoint pads it.
-    let declared: i64 = offsets[heads - 1] + vocab_sizes[heads - 1];
-    let pad = cfg.make_ngram_vocab_size_divisible_by.max(1) as i64;
-    let rows = (declared + pad - 1) / pad * pad;
-    let rows = rows as usize;
-    ensure!(
-        rows.is_multiple_of(cfg.split_ngram_parts),
-        "{rows} padded rows do not divide into {} shards",
-        cfg.split_ngram_parts
-    );
+    let rows = ngram_rows(cfg, &offsets, &vocab_sizes)?;
 
     // The shard names are whatever this VarBuilder would have asked
     // for, so the prefix is taken from it rather than rebuilt from the
@@ -1910,6 +1945,85 @@ fn load_ngram(
         head_dim,
         carried: Vec::new(),
     })
+}
+
+/// The n-gram table's rows: the last head's offset plus its own vocab,
+/// rounded up the way the checkpoint pads it.
+fn ngram_rows(cfg: &TextConfig, offsets: &[i64], vocab_sizes: &[i64]) -> Result<usize> {
+    let heads = cfg.ngram_heads();
+    ensure!(
+        offsets.len() == heads && vocab_sizes.len() == heads,
+        "{} offsets and {} vocab sizes for {heads} n-gram heads",
+        offsets.len(),
+        vocab_sizes.len()
+    );
+    let declared: i64 = offsets[heads - 1] + vocab_sizes[heads - 1];
+    let pad = cfg.make_ngram_vocab_size_divisible_by.max(1) as i64;
+    let rows = ((declared + pad - 1) / pad * pad) as usize;
+    ensure!(
+        rows.is_multiple_of(cfg.split_ngram_parts),
+        "{rows} padded rows do not divide into {} shards",
+        cfg.split_ngram_parts
+    );
+    Ok(rows)
+}
+
+/// The n-gram embedding from the GGUF alone: its hashing constants are
+/// the `<arch>.ple.*` metadata, its table `per_layer_token_embd`.
+#[cfg(any(test, feature = "strata-kernels"))]
+fn load_ngram_gguf(
+    gguf: &std::path::Path,
+    cfg: &TextConfig,
+    device: &Device,
+) -> Result<NGramEmbedding> {
+    let index = super::gguf_index::GgufIndex::open(gguf)?;
+    let arch = index
+        .ints
+        .keys()
+        .find_map(|k| k.strip_suffix(".ple.layer_multipliers"))
+        .context("the GGUF has no n-gram hashing constants (<arch>.ple.layer_multipliers)")?
+        .to_string();
+    let get = |k: &str| {
+        index
+            .ints
+            .get(&format!("{arch}.ple.{k}"))
+            .cloned()
+            .with_context(|| format!("the GGUF has no {arch}.ple.{k}"))
+    };
+    let multipliers = get("layer_multipliers")?;
+    let vocab_sizes = get("head_vocab_sizes")?;
+    let offsets = get("head_offsets")?;
+    ensure!(
+        multipliers.len() == cfg.ngram_size,
+        "{} n-gram multipliers for n-grams of {}",
+        multipliers.len(),
+        cfg.ngram_size
+    );
+    let rows = ngram_rows(cfg, &offsets, &vocab_sizes)?;
+    let head_dim = cfg.ngram_head_dim();
+    Ok(NGramEmbedding {
+        hasher: NGramHasher::new(
+            cfg.ngram_size,
+            cfg.heads_per_ngram,
+            multipliers,
+            vocab_sizes,
+            offsets,
+            cfg.eos_token_id,
+        )?,
+        table: gguf_ngram_table(gguf, rows, head_dim, device)?,
+        heads: cfg.ngram_heads(),
+        head_dim,
+        carried: Vec::new(),
+    })
+}
+
+#[cfg(not(any(test, feature = "strata-kernels")))]
+fn load_ngram_gguf(
+    _gguf: &std::path::Path,
+    _cfg: &TextConfig,
+    _device: &Device,
+) -> Result<NGramEmbedding> {
+    anyhow::bail!("reading the n-gram embedding from a GGUF needs the strata-kernels feature")
 }
 
 fn int_vec(vb: &ShardedVarBuilder, name: &str, len: usize) -> Result<Vec<i64>> {

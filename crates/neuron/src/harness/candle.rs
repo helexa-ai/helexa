@@ -2953,6 +2953,22 @@ impl CandleHarness {
         spec: &ModelSpec,
         source_id: &cortex_core::source::ModelSourceId,
     ) -> Result<(PathBuf, PathBuf, Vec<PathBuf>)> {
+        let (config, tokenizer, safetensors, _) =
+            self.resolve_dense_files_for(spec, source_id, false).await?;
+        Ok((config, tokenizer, safetensors))
+    }
+
+    /// As [`Self::resolve_dense_files`]. With `engine_may_serve_alone`
+    /// (a load onto a device worker), a model the native engine will
+    /// serve alone ([`super::arch::qwen4_exp::engine_alone`]) fetches
+    /// only the shards the engine does not replace — the vision tower's
+    /// — and the returned flag says so.
+    async fn resolve_dense_files_for(
+        &self,
+        spec: &ModelSpec,
+        source_id: &cortex_core::source::ModelSourceId,
+        engine_may_serve_alone: bool,
+    ) -> Result<(PathBuf, PathBuf, Vec<PathBuf>, bool)> {
         let api = self.hf_api_for(&source_id.scheme)?;
         let repo = api.model(source_id.repo_path());
         let display_id = source_id.to_string();
@@ -2971,6 +2987,20 @@ impl CandleHarness {
         // at load (#272, #280).
         Self::fetch_model_sidecars(&repo, &display_id).await;
 
+        let alone = engine_may_serve_alone
+            && std::fs::read_to_string(&config_path).is_ok_and(|text| {
+                let gguf = self.engine_gguf(spec).is_some();
+                super::arch::qwen4_exp::engine_alone(&text, gguf)
+                    && experts_on_host(spec, &config_path, gguf)
+            });
+        if alone {
+            tracing::info!(
+                model = %display_id,
+                "the native engine serves this model from its GGUF alone; \
+                 fetching only the checkpoint shards it does not replace"
+            );
+        }
+
         // Prefer the sharded layout (most HF dense models > 5B ship it).
         let safetensors_paths = match repo.get("model.safetensors.index.json").await {
             Ok(index_path) => {
@@ -2985,8 +3015,9 @@ impl CandleHarness {
                         anyhow::anyhow!("safetensors index missing weight_map object")
                     })?;
                 let unique: std::collections::BTreeSet<String> = weight_map
-                    .values()
-                    .filter_map(|v| v.as_str().map(String::from))
+                    .iter()
+                    .filter(|(name, _)| !alone || super::arch::qwen4_exp::engine_alone_reads(name))
+                    .filter_map(|(_, v)| v.as_str().map(String::from))
                     .collect();
                 let mut paths = Vec::with_capacity(unique.len());
                 for fname in unique {
@@ -3007,7 +3038,7 @@ impl CandleHarness {
                 vec![p]
             }
         };
-        Ok((config_path, tokenizer_path, safetensors_paths))
+        Ok((config_path, tokenizer_path, safetensors_paths, alone))
     }
 
     /// Resolve + load a GGUF (pre-quantized) Qwen3. Returns the
@@ -4423,8 +4454,8 @@ impl Harness for CandleHarness {
                     false,
                 )
             } else {
-                let (config_path, tokenizer_path, safetensors_paths) =
-                    self.resolve_dense_files(spec, &source_id).await?;
+                let (config_path, tokenizer_path, safetensors_paths, engine_alone) =
+                    self.resolve_dense_files_for(spec, &source_id, true).await?;
                 let meta = VisionMeta::from_config_path(&config_path);
                 // Context-limit physics (#67): single-GPU → world_size 1.
                 // `None` for dense archs with no profile builder — they
@@ -4466,6 +4497,7 @@ impl Harness for CandleHarness {
                         super::device_worker::ExpertLoad {
                             on_host: experts_on_host,
                             gguf: engine_gguf,
+                            alone: engine_alone,
                         },
                     )
                     .await

@@ -26,6 +26,9 @@ pub struct GgufTensor {
 pub struct GgufIndex {
     pub shards: Vec<PathBuf>,
     pub tensors: HashMap<String, GgufTensor>,
+    /// The metadata's integer values, scalars and arrays alike (a
+    /// negative scalar is left out).
+    pub ints: HashMap<String, Vec<i64>>,
 }
 
 fn read_u32(r: &mut impl Read) -> Result<u32> {
@@ -63,16 +66,78 @@ fn scalar_size(value_type: u32) -> Option<i64> {
     }
 }
 
-/// Skips one value, returning it when it is a non-negative integer of
-/// 32 or 64 bits (`general.alignment` and the shape keys are).
-fn skip_value(r: &mut (impl Read + Seek), value_type: u32) -> Result<Option<u64>> {
-    match value_type {
-        4 => return Ok(Some(u64::from(read_u32(r)?))),
-        5 => return Ok(u64::try_from(read_u32(r)? as i32).ok()),
-        10 => return Ok(Some(read_u64(r)?)),
-        11 => return Ok(u64::try_from(read_u64(r)? as i64).ok()),
-        _ => {}
+/// One integer of a GGUF integer type, widened.
+fn read_int(r: &mut impl Read, value_type: u32) -> Result<Option<i64>> {
+    let mut b = [0; 8];
+    Ok(Some(match value_type {
+        0 => {
+            r.read_exact(&mut b[..1])?;
+            i64::from(b[0])
+        }
+        1 => {
+            r.read_exact(&mut b[..1])?;
+            i64::from(b[0] as i8)
+        }
+        2 => {
+            r.read_exact(&mut b[..2])?;
+            i64::from(u16::from_le_bytes([b[0], b[1]]))
+        }
+        3 => {
+            r.read_exact(&mut b[..2])?;
+            i64::from(i16::from_le_bytes([b[0], b[1]]))
+        }
+        4 => i64::from(read_u32(r)?),
+        5 => i64::from(read_u32(r)? as i32),
+        10 => i64::try_from(read_u64(r)?).context("u64 beyond i64")?,
+        11 => read_u64(r)? as i64,
+        _ => return Ok(None),
+    }))
+}
+
+/// Reads one value, returning it when it is an integer or an array of
+/// integers, and skipping it otherwise.
+fn int_value(r: &mut (impl Read + Seek), value_type: u32) -> Result<Option<Vec<i64>>> {
+    if let Some(v) = read_int(r, value_type)? {
+        return Ok(Some(vec![v]));
     }
+    if value_type == 9 {
+        let element = read_u32(r)?;
+        let count = read_u64(r)?;
+        if matches!(element, 0..=5 | 10 | 11) {
+            ensure!(count <= 1 << 24, "implausible GGUF array length {count}");
+            let mut out = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                out.push(read_int(r, element)?.expect("an integer type"));
+            }
+            return Ok(Some(out));
+        }
+        skip_array(r, element, count)?;
+        return Ok(None);
+    }
+    skip_value(r, value_type)?;
+    Ok(None)
+}
+
+fn skip_array(r: &mut (impl Read + Seek), element: u32, count: u64) -> Result<()> {
+    if let Some(size) = scalar_size(element) {
+        skip(
+            r,
+            size.checked_mul(i64::try_from(count)?)
+                .context("GGUF array size")?,
+        )
+    } else if element == 8 {
+        for _ in 0..count {
+            let len = read_u64(r)?;
+            skip(r, i64::try_from(len)?)?;
+        }
+        Ok(())
+    } else {
+        bail!("unsupported GGUF array element type {element}");
+    }
+}
+
+/// Skips one value.
+fn skip_value(r: &mut (impl Read + Seek), value_type: u32) -> Result<Option<u64>> {
     if let Some(size) = scalar_size(value_type) {
         skip(r, size)?;
         return Ok(None);
@@ -85,20 +150,7 @@ fn skip_value(r: &mut (impl Read + Seek), value_type: u32) -> Result<Option<u64>
         9 => {
             let element = read_u32(r)?;
             let count = read_u64(r)?;
-            if let Some(size) = scalar_size(element) {
-                skip(
-                    r,
-                    size.checked_mul(i64::try_from(count)?)
-                        .context("GGUF array size")?,
-                )?;
-            } else if element == 8 {
-                for _ in 0..count {
-                    let len = read_u64(r)?;
-                    skip(r, i64::try_from(len)?)?;
-                }
-            } else {
-                bail!("unsupported GGUF array element type {element}");
-            }
+            skip_array(r, element, count)?;
         }
         other => bail!("unknown GGUF value type {other}"),
     }
@@ -109,7 +161,7 @@ fn read_shard(
     path: &Path,
     shard: usize,
     out: &mut HashMap<String, GgufTensor>,
-    meta: &mut HashMap<String, u64>,
+    meta: &mut HashMap<String, Vec<i64>>,
 ) -> Result<()> {
     let mut r =
         BufReader::new(File::open(path).with_context(|| format!("open {}", path.display()))?);
@@ -125,10 +177,14 @@ fn read_shard(
     for _ in 0..n_kv {
         let key = read_string(&mut r)?;
         let value_type = read_u32(&mut r)?;
-        if let Some(v) = skip_value(&mut r, value_type)? {
+        if let Some(v) = int_value(&mut r, value_type)? {
             if key == "general.alignment" {
-                ensure!(v > 0 && v.is_power_of_two(), "bad GGUF alignment {v}");
-                alignment = v;
+                let a = v.first().copied().unwrap_or(0);
+                ensure!(
+                    a > 0 && (a as u64).is_power_of_two(),
+                    "bad GGUF alignment {a}"
+                );
+                alignment = a as u64;
             }
             meta.insert(key, v);
         }
@@ -196,8 +252,19 @@ impl GgufIndex {
         for (i, path) in shards.iter().enumerate() {
             read_shard(path, i, &mut tensors, &mut meta)?;
         }
-        split_merged(&mut tensors, &meta).with_context(|| format!("{}", first.display()))?;
-        Ok(Self { shards, tensors })
+        let scalars: HashMap<String, u64> = meta
+            .iter()
+            .filter_map(|(k, v)| match v.as_slice() {
+                [x] => u64::try_from(*x).ok().map(|x| (k.clone(), x)),
+                _ => None,
+            })
+            .collect();
+        split_merged(&mut tensors, &scalars).with_context(|| format!("{}", first.display()))?;
+        Ok(Self {
+            shards,
+            tensors,
+            ints: meta,
+        })
     }
 }
 
@@ -500,6 +567,21 @@ mod tests {
         );
         assert!(!t.contains_key("blk.3.attn_qkv_gate.weight"));
         assert_eq!(at("blk.3.ffn_norm.weight"), (3 << 30, vec![2048]));
+    }
+
+    /// Integer metadata comes through, arrays included; strings and
+    /// string arrays are skipped, not misread.
+    #[test]
+    fn integer_metadata_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        let bytes = shard_with(32, &[("x.count", 7)], &[]);
+        File::create(&path).unwrap().write_all(&bytes).unwrap();
+        let ints = GgufIndex::open(&path).unwrap().ints;
+        assert_eq!(ints["x.count"], [7]);
+        assert_eq!(ints["a.numbers"], [0, 0, 0]);
+        assert_eq!(ints["general.alignment"], [32]);
+        assert!(!ints.contains_key("a.string") && !ints.contains_key("a.array"));
     }
 
     /// A merged projection whose rows the shape keys do not account for
