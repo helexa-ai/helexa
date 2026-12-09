@@ -1,7 +1,7 @@
 # Vendored from Strata
 
 These files are an unmodified subset of [Strata](https://github.com/Niko1221/Strata)
-at commit `6a6db7ff58c283cf28d2b913404b5fa31a767eaa`, kept at their upstream paths so
+at commit `c9eea9679fa71b2bb73b4e46128d8b91748c93d1`, kept at their upstream paths so
 their relative includes work and so they can be diffed against upstream.
 
 - Strata is MIT licensed. See `LICENSE`.
@@ -9,6 +9,11 @@ their relative includes work and so they can be diffed against upstream.
   licensed. See `engine/third_party/ggml/LICENSE` and `VERSION.txt`.
 
 To update, copy the same paths from a newer upstream commit and change the commit above.
+Update the full include closure along with the sources: each kernel's headers,
+and theirs, from the same commit (#429 moved from `6a6db7ff5` to v0.2.29 this way).
+`rdna_gr.cu` is AMD's fused hyper-connection read; on CUDA it compiles to the no-op
+hooks `fused_gr.cu` calls.
+
 Do not edit these files in place; neuron's adapter is `crates/neuron/src/cuda/strata_adapter/strata_shim.cu`.
 
 ## Decode kernels for the native engine (#427)
