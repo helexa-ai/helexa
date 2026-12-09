@@ -81,9 +81,41 @@ impl GgufNGramTable {
             offset + rows * row_bytes <= map.len(),
             "{TABLE_NAME} runs past its shard"
         );
+        let bytes = rows * row_bytes;
+        // Rows are read at random, one 4 KiB fault apiece when the page
+        // cache is cold: on a slow disk, a decode stall per token. A table
+        // read in once is no safer, since pages touched once are the
+        // first the kernel evicts when other files are read. With memory
+        // to spare the table is locked in (read once, sequentially);
+        // where locking is refused it is at least read in now.
+        let available = mem_available_bytes();
+        let resident = if available.is_some_and(|a| worth_holding(bytes as u64, a)) {
+            let started = std::time::Instant::now();
+            // SAFETY: the range lies inside `map` (checked above), which
+            // lives as long as the lock is wanted; munmap releases it.
+            let locked = unsafe { libc::mlock(map.as_ptr().add(offset).cast(), bytes) } == 0;
+            if locked {
+                tracing::info!(
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "PLE n-gram table locked in memory"
+                );
+                "locked"
+            } else {
+                let error = std::io::Error::last_os_error();
+                if let Err(e) = map.advise_range(Advice::WillNeed, offset, bytes) {
+                    tracing::warn!(error = %e, "n-gram table read-ahead not started");
+                }
+                tracing::warn!(%error, "PLE n-gram table not locked; read ahead instead, and may be evicted");
+                "read ahead"
+            }
+        } else {
+            "paged"
+        };
         tracing::info!(
             rows,
-            gib = (rows * row_bytes) as f64 / (1u64 << 30) as f64,
+            gib = bytes as f64 / (1u64 << 30) as f64,
+            resident,
+            available_gib = available.map(|a| a as f64 / (1u64 << 30) as f64),
             "PLE n-gram table from GGUF (IQ4_NL)"
         );
         Ok(Self {
@@ -113,6 +145,21 @@ impl GgufNGramTable {
         let table = &self.map[self.offset..self.offset + self.rows * self.row_bytes];
         gather_rows(table, self.row_bytes, self.head_dim, rows, out)
     }
+}
+
+/// Whether a `table`-byte table is held in memory from load, given
+/// `available` bytes: when it takes at most half, so the rest of the
+/// host keeps its memory and its page cache.
+fn worth_holding(table: u64, available: u64) -> bool {
+    table.checked_mul(2).is_some_and(|t| t <= available)
+}
+
+/// `MemAvailable` from /proc/meminfo, in bytes.
+fn mem_available_bytes() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
 }
 
 /// Dequantises `rows` of `table` (whole rows of `row_bytes`), in order,
@@ -209,6 +256,17 @@ impl NGramTable for GgufNGramTable {
 
 #[cfg(test)]
 mod tests {
+
+    /// A table is held only when it leaves half the memory free.
+    #[test]
+    fn a_table_is_held_only_with_room_to_spare() {
+        const GIB: u64 = 1 << 30;
+        assert!(worth_holding(11 * GIB, 120 * GIB));
+        assert!(worth_holding(11 * GIB, 22 * GIB));
+        assert!(!worth_holding(11 * GIB, 21 * GIB));
+        assert!(!worth_holding(u64::MAX, u64::MAX));
+    }
+
     use super::*;
 
     #[test]
