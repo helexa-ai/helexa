@@ -86,8 +86,9 @@ struct Prefill {
     gdn: PrefillGdn,
     qsa: PrefillQsa,
     moe: PrefillMoe,
-    /// The region `gdn` and `qsa` carve their large buffers from: a
-    /// layer is one kind or the other, so they take turns with it.
+    /// The region `gdn`, `qsa` and `moe` carve their large buffers from:
+    /// a layer is one kind of attention or the other, and its MoE half
+    /// runs after its attention half, so they take turns with it.
     _shared: CudaSlice<u8>,
     /// The chunk's residual, `[t][hc * n_embd]`.
     r: CudaSlice<f32>,
@@ -1008,12 +1009,18 @@ impl NativeDecoder {
 
     fn prefill_buffers(&self, cap: usize, ring: usize) -> Result<Prefill> {
         let d = &self.device;
-        // Measured by carving an empty region, then carved for real.
+        let max_blob = self.experts.max_blob_bytes();
+        // A layer's attention half (linear or full) and its MoE half run
+        // one after the other, so their chunk-sized scratch shares one
+        // region the size of the largest set, as in Strata's prompt path.
+        // Measured by carving an empty region, then carved for real; the
+        // measuring MoE takes a two-slot ring, freed at once.
         let shared_bytes = {
-            let (mut g, mut q) = (Carve::measure(), Carve::measure());
+            let (mut g, mut q, mut e) = (Carve::measure(), Carve::measure(), Carve::measure());
             PrefillGdn::new(d, &self.s, cap, &mut g)?;
             PrefillQsa::new(d, &self.s, &self.a, cap, &mut q)?;
-            g.used().max(q.used())
+            PrefillMoe::new(d, &self.s, &self.m, cap, 2, max_blob, &mut e)?;
+            g.used().max(q.used()).max(e.used())
         };
         // SAFETY: the carved buffers are written before they are read.
         let shared = unsafe { d.alloc::<u8>(shared_bytes)? };
@@ -1028,7 +1035,8 @@ impl NativeDecoder {
                 &self.m,
                 cap,
                 ring,
-                self.experts.max_blob_bytes(),
+                max_blob,
+                &mut Carve::over(&shared),
             )?,
             _shared: shared,
             r: d.alloc_zeros::<f32>(cap * self.s.hc * self.s.n_embd)?,

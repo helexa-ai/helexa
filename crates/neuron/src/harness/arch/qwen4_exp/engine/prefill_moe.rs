@@ -36,17 +36,18 @@ use std::ffi::c_void;
 use anyhow::{Context, Result, bail, ensure};
 use candle_core::CudaDevice;
 use candle_core::cuda_backend::cudarc::cublas::{result as blas, sys as blas_sys};
-use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr, result as driver, sys};
+use candle_core::cuda_backend::cudarc::driver::{CudaSlice, result as driver, sys};
 
 use super::gdn::GdnShapes;
 use super::moe::{MoeShapes, MoeWeights};
+use super::scratch::{Buf, Carve, DevAddr};
 use crate::cuda::strata as ffi;
 use crate::harness::arch::qwen4_exp::native_experts::PrefillLayer;
 
 const GGML_Q8_0: u32 = 8;
 
-fn address<T>(slice: &CudaSlice<T>) -> u64 {
-    slice.device_ptr(slice.stream()).0
+fn address(buf: &impl DevAddr) -> u64 {
+    buf.dev_addr()
 }
 
 /// Turns a prefill kernel status into an error naming the step.
@@ -338,25 +339,25 @@ impl Drop for Ring {
 /// Buffers for chunks of up to `cap` tokens, allocated once.
 pub struct PrefillMoe {
     cap: usize,
-    x16: CudaSlice<u16>,
-    logits: CudaSlice<f32>,
+    x16: Buf<u16>,
+    logits: Buf<f32>,
     ids: CudaSlice<i32>,
     w: CudaSlice<f32>,
     /// `ids` and `w` without the peer's pairs (out of range, weight 0).
     ids_m: CudaSlice<i32>,
     w_m: CudaSlice<f32>,
-    xa: CudaSlice<u8>,
+    xa: Buf<u8>,
     group: CudaSlice<u8>,
     slot: CudaSlice<i32>,
     src: CudaSlice<i32>,
-    ha: CudaSlice<u8>,
-    dm: CudaSlice<f32>,
-    xh: CudaSlice<u16>,
+    ha: Buf<u8>,
+    dm: Buf<f32>,
+    xh: Buf<u16>,
     wq: CudaSlice<u16>,
-    gate: CudaSlice<f32>,
-    up: CudaSlice<f32>,
-    h16: CudaSlice<u16>,
-    shared: CudaSlice<f32>,
+    gate: Buf<f32>,
+    up: Buf<f32>,
+    h16: Buf<u16>,
+    shared: Buf<f32>,
     sg: CudaSlice<f32>,
     /// The peer card's share of the experts, opened at its first chunk.
     peer: Option<PeerPrefill>,
@@ -366,7 +367,10 @@ pub struct PrefillMoe {
 
 impl PrefillMoe {
     /// `ring_slots` expert slots of `max_blob` bytes each stage the
-    /// experts the tier does not hold.
+    /// experts the tier does not hold. The chunk-sized scratch is carved
+    /// from `region`, which the layer's attention half also carves: the
+    /// two halves run one after the other on one stream, and nothing the
+    /// block leaves there is read after it returns.
     pub fn new(
         device: &CudaDevice,
         s: &GdnShapes,
@@ -374,6 +378,7 @@ impl PrefillMoe {
         cap: usize,
         ring_slots: usize,
         max_blob: usize,
+        region: &mut Carve,
     ) -> Result<Self> {
         configure();
         ensure!(ring_slots >= 2, "the expert ring needs at least two slots");
@@ -392,26 +397,25 @@ impl PrefillMoe {
         unsafe {
             Ok(Self {
                 cap,
-                x16: device.alloc::<u16>(cap * n)?,
-                logits: device.alloc::<f32>(cap * m.experts)?,
+                x16: region.take(cap * n)?,
+                logits: region.take(cap * m.experts)?,
                 ids: device.alloc::<i32>(rows)?,
                 w: device.alloc::<f32>(rows)?,
                 ids_m: device.alloc::<i32>(rows)?,
                 w_m: device.alloc::<f32>(rows)?,
-                xa: device.alloc::<u8>(xa_bytes)?,
+                xa: region.take(xa_bytes)?,
                 group: device.alloc::<u8>(group_bytes)?,
                 slot: device.alloc::<i32>(rows)?,
                 src: device.alloc::<i32>(rows)?,
-                ha: device.alloc::<u8>(ha_bytes)?,
-                // Zeroed: the peer's pairs all read row 0 at weight 0,
-                // which must be a number before any expert has written it.
-                dm: device.alloc_zeros::<f32>(rows * n)?,
-                xh: device.alloc::<u16>(cap * n)?,
+                ha: region.take(ha_bytes)?,
+                // Row 0 is zeroed by each block: see `forward`.
+                dm: region.take(rows * n)?,
+                xh: region.take(cap * n)?,
                 wq: device.alloc::<u16>(n * m.n_ff)?,
-                gate: device.alloc::<f32>(cap * m.n_ff)?,
-                up: device.alloc::<f32>(cap * m.n_ff)?,
-                h16: device.alloc::<u16>(cap * m.n_ff)?,
-                shared: device.alloc::<f32>(cap * n)?,
+                gate: region.take(cap * m.n_ff)?,
+                up: region.take(cap * m.n_ff)?,
+                h16: region.take(cap * m.n_ff)?,
+                shared: region.take(cap * n)?,
                 sg: device.alloc::<f32>(cap)?,
                 peer: None,
                 ring: Ring::new(device, ring_slots, max_blob)?,
@@ -628,6 +632,16 @@ impl PrefillMoe {
                     "peer experts",
                 )?;
             }
+        }
+
+        // The combine reads the peer's pairs at row 0 and weight 0, so row
+        // 0 must hold numbers: the region holds whatever the attention
+        // half left there, and an expert's rows land in it only if this
+        // card computes any.
+        if peer.is_some() {
+            // SAFETY: `dm` holds `cap * k >= 1` rows of `n` floats; on `stream`.
+            unsafe { driver::memset_d8_async(address(&self.dm), 0, n * 4, main) }
+                .map_err(|e| anyhow::anyhow!("zero the peer's row: {e}"))?;
         }
 
         // ---- the shared expert, queued before the routed experts so it

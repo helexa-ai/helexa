@@ -1,9 +1,10 @@
 //! Prompt buffers that layers of different kinds take turns with (#430).
 //!
-//! A layer is either linear attention or full attention, never both, so
+//! A layer is either linear attention or full attention, never both, and
+//! its MoE half runs after its attention half on the same stream, so
 //! their chunk-sized buffers are never live at once: one allocation the
-//! size of the larger set serves both. At 16,384-token chunks that is
-//! about 2 GB less than two allocations.
+//! size of the largest set serves all three. At 16,384-token chunks each
+//! set is 2 to 2.4 GB.
 //!
 //! A [`Carve`] hands out aligned, typed pieces of one region. Run over
 //! [`Carve::measure`] first, it says how large the region must be.
