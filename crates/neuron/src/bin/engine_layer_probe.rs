@@ -508,6 +508,7 @@ fn run_moe_prefill(
     layer: usize,
     tokens: usize,
 ) -> Result<()> {
+    use neuron::harness::arch::qwen4_exp::engine::scratch::Carve;
     use neuron::harness::arch::qwen4_exp::engine::{moe, prefill_moe};
     use neuron::harness::arch::qwen4_exp::native_experts::{
         CacheSize, GgufExpertSource, NativeExpertFactory,
@@ -587,6 +588,18 @@ fn run_moe_prefill(
         .and_then(|v| v.parse().ok())
         .unwrap_or(64);
     let run = |ring: usize| -> Result<(Vec<f32>, u128)> {
+        let mut need = Carve::measure();
+        prefill_moe::PrefillMoe::new(
+            &cuda,
+            &shapes,
+            &mshapes,
+            tokens,
+            2,
+            experts.max_blob_bytes(),
+            &mut need,
+        )?;
+        // SAFETY: the carved buffers are written before they are read.
+        let region = unsafe { cuda.alloc::<u8>(need.used())? };
         let mut pf = prefill_moe::PrefillMoe::new(
             &cuda,
             &shapes,
@@ -594,6 +607,7 @@ fn run_moe_prefill(
             tokens,
             ring,
             experts.max_blob_bytes(),
+            &mut Carve::over(&region),
         )?;
         let bo = cuda.alloc_zeros::<f32>(tokens * shapes.n_embd)?;
         let plan = experts.prefill_layer(layer)?;
@@ -644,6 +658,18 @@ fn run_moe_prefill(
             .to_dtype(DType::F32)?,
     )?;
     let order: Vec<Vec<u32>> = probs.arg_sort_last_dim(false)?.to_vec2()?;
+    let mut need = Carve::measure();
+    prefill_moe::PrefillMoe::new(
+        &cuda,
+        &shapes,
+        &mshapes,
+        tokens,
+        2,
+        experts.max_blob_bytes(),
+        &mut need,
+    )?;
+    // SAFETY: the carved buffers are written before they are read.
+    let region = unsafe { cuda.alloc::<u8>(need.used())? };
     let mut pf = prefill_moe::PrefillMoe::new(
         &cuda,
         &shapes,
@@ -651,6 +677,7 @@ fn run_moe_prefill(
         tokens,
         ring,
         experts.max_blob_bytes(),
+        &mut Carve::over(&region),
     )?;
     let bo = cuda.alloc_zeros::<f32>(tokens * n)?;
     pf.forward(
