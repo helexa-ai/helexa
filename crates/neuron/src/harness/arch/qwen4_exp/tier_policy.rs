@@ -136,6 +136,85 @@ pub fn plan_peer(
     plan
 }
 
+/// A card that could hold a peer expert tier.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerCandidate {
+    pub ordinal: usize,
+    /// Free memory now, bytes.
+    pub free: u64,
+    /// Total memory, bytes.
+    pub total: u64,
+}
+
+/// The share of a peer card kept free for other work, such as models
+/// cortex cold-loads there: one eighth, 4 GiB of a 32 GB card.
+pub const PEER_RESERVE_SHARE: u64 = 8;
+
+/// A peer tier smaller than this does not pay for the traffic it adds.
+pub const MIN_PEER_TIER: u64 = 2 << 30;
+
+/// Bytes of `card` a peer tier may take: its free memory less the
+/// reserve, which is `reserve` when set and a fixed share otherwise.
+pub fn peer_budget(card: &PeerCandidate, reserve: Option<u64>) -> u64 {
+    let reserve = reserve.unwrap_or(card.total / PEER_RESERVE_SHARE);
+    card.free.saturating_sub(reserve)
+}
+
+/// The card to hold a peer tier: the one with the most room after its
+/// reserve, if that room reaches [`MIN_PEER_TIER`]. Candidates are the
+/// other cards whose kernels this build runs.
+pub fn choose_peer(candidates: &[PeerCandidate], reserve: Option<u64>) -> Option<usize> {
+    candidates
+        .iter()
+        .map(|c| (c.ordinal, peer_budget(c, reserve)))
+        .filter(|&(_, budget)| budget >= MIN_PEER_TIER)
+        .max_by_key(|&(ordinal, budget)| (budget, std::cmp::Reverse(ordinal)))
+        .map(|(ordinal, _)| ordinal)
+}
+
+#[cfg(test)]
+mod peer_choice_tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    fn card(ordinal: usize, free_gib: u64, total_gib: u64) -> PeerCandidate {
+        PeerCandidate {
+            ordinal,
+            free: free_gib * GIB,
+            total: total_gib * GIB,
+        }
+    }
+
+    #[test]
+    fn an_idle_card_keeps_an_eighth_free() {
+        let c = card(1, 31, 32);
+        assert_eq!(peer_budget(&c, None), 27 * GIB);
+        assert_eq!(choose_peer(&[c], None), Some(1));
+    }
+
+    #[test]
+    fn a_set_reserve_replaces_the_share() {
+        let c = card(1, 31, 32);
+        assert_eq!(peer_budget(&c, Some(8 * GIB)), 23 * GIB);
+    }
+
+    #[test]
+    fn a_card_without_room_is_not_used() {
+        // 5 GiB free of 24: 3 GiB reserved leaves 2 GiB, just enough;
+        // 4 GiB free leaves 1 GiB, which is not.
+        assert_eq!(choose_peer(&[card(1, 5, 24)], None), Some(1));
+        assert_eq!(choose_peer(&[card(1, 4, 24)], None), None);
+        assert_eq!(choose_peer(&[], None), None);
+    }
+
+    #[test]
+    fn the_card_with_most_room_wins_and_ties_go_to_the_lower_ordinal() {
+        let cards = [card(1, 10, 32), card(2, 20, 32), card(3, 20, 32)];
+        assert_eq!(choose_peer(&cards, None), Some(2));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

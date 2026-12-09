@@ -251,19 +251,14 @@ jobs:
           # model_env: per-host environment for the resident model,
           # space-separated KEY=VALUE pairs, written to the same drop-in.
           # beast serves Qwen3.8-Flash-Next (#427), set up by naming its
-          # GGUF in neuron.toml (#433). The 24,576 context is a 16k prompt
-          # plus an 8k reply, the longest prompt measured on this stack.
-          # The second 5090 is a peer expert tier: it holds the next
-          # ~27 GiB of hot experts and computes their outputs beside the
-          # first card's, which more than doubled decode (34 -> 82 tok/s
-          # short, 31 -> 71 at 4k), keeping 4 GiB free for other work.
+          # GGUF in neuron.toml (#433); it takes the second 5090 as a peer
+          # expert tier by itself, keeping an eighth of it free. The 24,576
+          # context is a 16k prompt plus an 8k reply, the longest prompt
+          # measured on this stack.
           - host: beast.hanzalova.internal
             flavour: blackwell
             load_timeout: 900
             max_prompt_tokens: 24576
-            model_env: >-
-              NEURON_EXPERT_PEER_DEVICE=1
-              NEURON_EXPERT_PEER_RESERVE_MB=4096
           # benjy: the everyday class (Qwen3-8B) plus the cold-swap
           # targets that take turns with it -- Z-Image and ACE-Step music.
           - host: benjy.hanzalova.internal

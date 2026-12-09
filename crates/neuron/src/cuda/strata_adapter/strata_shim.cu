@@ -416,6 +416,31 @@ void* neuron_peer_open(int device, int layers, int experts, int max_entries, int
 }
 
 /// Free memory on `device`, in bytes (0 on error).
+/// The number of CUDA devices, 0 on error. Creates no context.
+int neuron_device_count() {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    return n;
+}
+
+/// `device`'s compute capability and total memory, without creating a
+/// context on it. Returns the CUDA status.
+int neuron_device_props(int device, int* major, int* minor, size_t* total) {
+    cudaDeviceProp prop;
+    cudaError_t status = cudaGetDeviceProperties(&prop, device);
+    if (status != cudaSuccess) {
+        cudaGetLastError();
+        return (int)status;
+    }
+    *major = prop.major;
+    *minor = prop.minor;
+    *total = prop.totalGlobalMem;
+    return 0;
+}
+
 size_t neuron_peer_free_bytes(int device) {
     DeviceScope scope(device);
     size_t free = 0, total = 0;
