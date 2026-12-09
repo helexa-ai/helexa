@@ -299,6 +299,16 @@ mod device {
         /// Bytes the tensor occupies.
         pub fn bytes(&self) -> Result<usize> {
             tensor_bytes(self.ggml_type, self.values())
+                .or_else(|| {
+                    // The K- and i-quants (Qwen4-35B-A3B's Q5_K embedding):
+                    // Strata's row size, which is 0 for a type it lacks.
+                    let row = *self.dims.first()?;
+                    let rows = self.values() / row as usize;
+                    // SAFETY: a pure function of its arguments.
+                    let bytes =
+                        unsafe { ffi::neuron_strata_row_bytes(self.ggml_type as i32, row as i64) };
+                    (bytes > 0).then_some(bytes * rows)
+                })
                 .with_context(|| format!("no size for ggml type {}", self.ggml_type))
         }
 

@@ -304,6 +304,35 @@ fn rename_apart(objects: &[std::path::PathBuf], build_dir: &std::path::Path, pre
             }
         }
     }
+    // COMDAT group signatures too. GCC keys a constructor's or
+    // destructor's group by its C5/D5 name, which no `nm -g` line lists;
+    // left alone, the linker takes this set's group for a duplicate of
+    // the other set's, discards it, and the renamed symbols inside
+    // resolve to 0 (seen as `__cxa_atexit` given a null destructor).
+    for object in objects {
+        let out = Command::new("readelf")
+            .args(["-gW"])
+            .arg(object)
+            .output()
+            .expect("run readelf");
+        assert!(
+            out.status.success(),
+            "readelf failed on {}",
+            object.display()
+        );
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if !line.starts_with("COMDAT group section") {
+                continue;
+            }
+            if let Some(name) = line
+                .rsplit_once('[')
+                .and_then(|(_, rest)| rest.split_once(']'))
+                .map(|(name, _)| name)
+            {
+                symbols.insert(name.to_string());
+            }
+        }
+    }
     let map = build_dir.join(format!("{prefix}symbols.map"));
     let lines: String = symbols
         .iter()
