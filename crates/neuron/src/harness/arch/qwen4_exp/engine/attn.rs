@@ -19,7 +19,7 @@ use anyhow::{Result, ensure};
 use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr};
 use candle_core::{CudaDevice, DType, Tensor};
 
-use super::gdn::{self, GdnShapes, check};
+use super::gdn::{self, GdnShapes, PendingWrite, check};
 use super::weights::{DeviceTensor, Gguf};
 use crate::cuda::strata as ffi;
 
@@ -539,7 +539,9 @@ pub(super) fn quantize(x: u64, n: usize, q8: u64, stream: *mut c_void) {
 /// The mixer half of one full-attention layer, for one token at the
 /// position in `positions[0]` (a device array of at least `heads` equal
 /// entries: the rotary reads one per row). `qsa_step` is Strata's QSA
-/// step for the same position: pos, n_kv, completed blocks, width.
+/// step for the same position: pos, n_kv, completed blocks, width. Like
+/// `gdn::forward`, it makes `pending` in `residual` and returns its own
+/// write.
 ///
 /// QSA as Strata runs it: the indexer scores each completed block of 4
 /// past cells with its 4-head query, the best blocks fill a 2,048-cell
@@ -553,11 +555,11 @@ pub fn forward(
     a: &AttnShapes,
     positions: u64,
     qsa_step: u64,
+    pending: Option<PendingWrite>,
     residual: u64,
-    residual_out: u64,
     stream: *mut c_void,
-) -> Result<()> {
-    let (n_embd, hc, hc_lr) = (s.n_embd as i64, s.hc as i64, s.hc_lr as i64);
+) -> Result<PendingWrite> {
+    let n_embd = s.n_embd as i64;
     let pos = positions as *const i32;
     // SAFETY (all calls below): every pointer is a live device buffer of
     // the size its kernel reads or writes, as allocated in `AttnScratch`,
@@ -566,6 +568,7 @@ pub fn forward(
     unsafe {
         gdn::hc_read(
             residual,
+            pending,
             &w.hc_norm,
             &w.hc_down,
             &w.hc_up,
@@ -751,23 +754,10 @@ pub fn forward(
     }
     quantize(address(&sc.ctx), a.q_width(), address(&sc.ctx_q8), stream);
     mmvq(&w.o, address(&sc.ctx_q8), address(&sc.out), stream);
-    // SAFETY: as above.
-    unsafe {
-        check(
-            ffi::neuron_gr_write(
-                residual as *const f32,
-                address(&sc.out) as *const f32,
-                address(&sc.inject) as *const f32,
-                n_embd,
-                hc,
-                hc_lr,
-                residual_out as *mut f32,
-                stream,
-            ),
-            "attn gr_write",
-        )?;
-    }
-    Ok(())
+    Ok(PendingWrite {
+        block_out: address(&sc.out),
+        inject: address(&sc.inject),
+    })
 }
 
 /// The attention shapes of a qwen4_exp config, with a cache of
