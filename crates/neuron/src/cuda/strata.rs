@@ -183,6 +183,35 @@ kernels! {
         owner: *mut i32,
         stream: *mut c_void,
     ) -> i32;
+    /// One token's routing in one launch: the router top-k of `logits`
+    /// into `ids` and `weights` (the router kernels' bits), the group
+    /// arrays `neuron_strata_route_groups` would build from them, and the
+    /// ids into `usage` when it is not null. 512 experts top 10 or 256
+    /// top 8; returns the CUDA status, or -1 for another shape.
+    #[allow(clippy::too_many_arguments)]
+    pub fn neuron_strata_route_plan_one(
+        logits: *const f32,
+        n_experts: i32,
+        k: i32,
+        ids: *mut i32,
+        weights: *mut f32,
+        table: *const u64,
+        host_table: *const u64,
+        arena: u64,
+        blob_bytes: u64,
+        skip: u64,
+        grp_ptr: *mut u64,
+        grp_start: *mut i32,
+        n_groups: *mut i32,
+        ent_dst: *mut i32,
+        ent_tok: *mut i32,
+        w_out: *mut f32,
+        miss_src: *mut u64,
+        n_miss: *mut i32,
+        owner: *mut i32,
+        usage: *mut u32,
+        stream: *mut c_void,
+    ) -> i32;
     /// Opens a second card's expert tier on `device` (see the shim's
     /// `PeerTier`): `layers` layers of `experts` experts, with each layer's
     /// formats and blob size, and room for `max_entries` routed outputs

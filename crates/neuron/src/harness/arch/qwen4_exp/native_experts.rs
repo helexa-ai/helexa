@@ -424,6 +424,16 @@ struct Pending {
 
 /// Mapped pinned host memory for a layer's ids: written by a kernel
 /// through `device`, read by the host at `ptr` (#427).
+/// Where a routed launch's expert choice comes from.
+#[derive(Debug, Clone, Copy)]
+pub enum Route {
+    /// Chosen already: `ids` and `weights` hold `rows * k` entries.
+    Ids { ids: u64, weights: u64 },
+    /// One token's router `logits`: the launch picks the top k into
+    /// `ids` and `weights` itself.
+    Logits { logits: u64, ids: u64, weights: u64 },
+}
+
 struct MappedIds {
     ptr: *mut u32,
     device: u64,
@@ -1799,8 +1809,11 @@ impl GgufExpertSource {
         self.launch_routed(
             layer_index,
             tensor_address::<f32>(&x)?,
-            tensor_address::<u32>(&ids)?,
-            tensor_address::<f32>(&weights)?,
+            None,
+            Route::Ids {
+                ids: tensor_address::<u32>(&ids)?,
+                weights: tensor_address::<f32>(&weights)?,
+            },
             rows,
             k,
             device_address(&out),
@@ -1829,19 +1842,34 @@ impl GgufExpertSource {
     /// Once its buffers exist (first call) this allocates nothing and
     /// does not wait, so it can be captured. It does not adapt the tier:
     /// the caller does that between steps.
+    ///
+    /// `x_q8`, when given, is `x` already in q8_1 (the shared expert's
+    /// input is the same activation), so it is not quantized twice.
+    /// [`Route::Logits`] routes one token from the router's logits in the
+    /// same launch that plans the groups, and records the ids for the
+    /// tier itself: the caller skips [`Self::record_usage`].
     #[allow(clippy::too_many_arguments)]
     pub fn launch_routed(
         &self,
         layer_index: usize,
         x: u64,
-        ids: u64,
-        weights: u64,
+        x_q8: Option<u64>,
+        route: Route,
         rows: usize,
         k: usize,
         parts: u64,
         w_route: u64,
         stream: *mut c_void,
     ) -> candle_core::Result<()> {
+        let (ids, weights) = match route {
+            Route::Ids { ids, weights } => (ids, weights),
+            Route::Logits { ids, weights, .. } => {
+                if rows != 1 {
+                    candle_core::bail!("routing from logits takes one token, got {rows}");
+                }
+                (ids, weights)
+            }
+        };
         let routing = self
             .routing
             .as_ref()
@@ -1895,63 +1923,103 @@ impl GgufExpertSource {
         let n_miss = device_address(ws.n_miss.as_ref().expect("allocated"));
         let q8 = device_address(ws.q8.as_ref().expect("allocated"));
         let (skip, owner) = match self.peer.get() {
-            Some(peer) => {
-                if entries > max_rows * PEER_MAX_K {
-                    candle_core::bail!(
-                        "the peer tier takes at most {PEER_MAX_K} experts per token"
-                    );
-                }
-                // SAFETY: `x`, `ids` and `weights` hold `rows` tokens on
-                // this device, ready on `stream`.
-                let status = unsafe {
-                    ffi::neuron_peer_launch(
-                        peer.handle,
-                        layer_index as i32,
-                        x as *const f32,
-                        ids as *const u32,
-                        weights as *const f32,
-                        rows as i32,
-                        k as i32,
-                        stream,
-                    )
-                };
-                if status != 0 {
-                    candle_core::bail!(
-                        "peer expert launch on device {} failed with status {status}",
-                        peer.device
-                    );
-                }
-                (PEER_SENTINEL, device_address(&peer.owner))
-            }
+            Some(peer) => (PEER_SENTINEL, device_address(&peer.owner)),
             None => (NO_SKIP, 0),
         };
+        let grp_ptr = device_address(ws.grp_ptr.as_ref().expect("allocated"));
+        let grp_start = device_address(ws.grp_start.as_ref().expect("allocated"));
+        let n_groups = device_address(ws.n_groups.as_ref().expect("allocated"));
+        let ent_dst = device_address(ws.ent_dst.as_ref().expect("allocated"));
+        let ent_tok = device_address(ws.ent_tok.as_ref().expect("allocated"));
+        if let Route::Logits { logits, .. } = route {
+            let usage = self.usage_slot(layer_index, entries)?.unwrap_or(0);
+            // SAFETY: `logits` holds the layer's `experts` router logits,
+            // `ids` and `weights` room for `k` each, `usage` is null or
+            // `k` words of mapped host memory, and the rest are the
+            // workspace sized above; all on the one stream.
+            let status = unsafe {
+                ffi::neuron_strata_route_plan_one(
+                    logits as *const f32,
+                    experts as i32,
+                    k as i32,
+                    ids as *mut i32,
+                    weights as *mut f32,
+                    table_row as *const u64,
+                    host_row as *const u64,
+                    arena,
+                    layer.blob_bytes as u64,
+                    skip,
+                    grp_ptr as *mut u64,
+                    grp_start as *mut i32,
+                    n_groups as *mut i32,
+                    ent_dst as *mut i32,
+                    ent_tok as *mut i32,
+                    w_route as *mut f32,
+                    miss_src as *mut u64,
+                    n_miss as *mut i32,
+                    owner as *mut i32,
+                    usage as *mut u32,
+                    stream,
+                )
+            };
+            if status != 0 {
+                candle_core::bail!("route-and-plan kernel failed with status {status}");
+            }
+        }
+        if let Some(peer) = self.peer.get() {
+            if entries > max_rows * PEER_MAX_K {
+                candle_core::bail!("the peer tier takes at most {PEER_MAX_K} experts per token");
+            }
+            // SAFETY: `x`, `ids` and `weights` hold `rows` tokens on this
+            // device, ready on `stream`.
+            let status = unsafe {
+                ffi::neuron_peer_launch(
+                    peer.handle,
+                    layer_index as i32,
+                    x as *const f32,
+                    ids as *const u32,
+                    weights as *const f32,
+                    rows as i32,
+                    k as i32,
+                    stream,
+                )
+            };
+            if status != 0 {
+                candle_core::bail!(
+                    "peer expert launch on device {} failed with status {status}",
+                    peer.device
+                );
+            }
+        }
         // SAFETY: every pointer is a live device allocation sized above or
         // by the caller, and every kernel is ordered on the one stream.
         unsafe {
-            let status = ffi::neuron_strata_route_groups(
-                ids as *const u32,
-                weights as *const f32,
-                rows as i32,
-                k as i32,
-                table_row as *const u64,
-                host_row as *const u64,
-                arena,
-                layer.blob_bytes as u64,
-                experts as i32,
-                skip,
-                device_address(ws.grp_ptr.as_ref().expect("allocated")) as *mut u64,
-                device_address(ws.grp_start.as_ref().expect("allocated")) as *mut i32,
-                device_address(ws.n_groups.as_ref().expect("allocated")) as *mut i32,
-                device_address(ws.ent_dst.as_ref().expect("allocated")) as *mut i32,
-                device_address(ws.ent_tok.as_ref().expect("allocated")) as *mut i32,
-                w_route as *mut f32,
-                miss_src as *mut u64,
-                n_miss as *mut i32,
-                owner as *mut i32,
-                stream,
-            );
-            if status != 0 {
-                candle_core::bail!("route kernel failed with status {status}");
+            if let Route::Ids { .. } = route {
+                let status = ffi::neuron_strata_route_groups(
+                    ids as *const u32,
+                    weights as *const f32,
+                    rows as i32,
+                    k as i32,
+                    table_row as *const u64,
+                    host_row as *const u64,
+                    arena,
+                    layer.blob_bytes as u64,
+                    experts as i32,
+                    skip,
+                    grp_ptr as *mut u64,
+                    grp_start as *mut i32,
+                    n_groups as *mut i32,
+                    ent_dst as *mut i32,
+                    ent_tok as *mut i32,
+                    w_route as *mut f32,
+                    miss_src as *mut u64,
+                    n_miss as *mut i32,
+                    owner as *mut i32,
+                    stream,
+                );
+                if status != 0 {
+                    candle_core::bail!("route kernel failed with status {status}");
+                }
             }
             let status = ffi::neuron_strata_gather_blobs(
                 miss_src as *const u64,
@@ -1964,27 +2032,35 @@ impl GgufExpertSource {
             if status != 0 {
                 candle_core::bail!("miss gather failed with status {status}");
             }
-            ffi::neuron_strata_quantize_q8_1(
-                x as *const f32,
-                rows as i64,
-                hidden as i64,
-                q8 as *mut c_void,
-                stream,
-            );
-            let status = ffi::neuron_strata_last_error();
-            if status != 0 {
-                candle_core::bail!("expert activation quantize failed with CUDA status {status}");
-            }
+            let q8 = match x_q8 {
+                Some(q8) => q8,
+                None => {
+                    ffi::neuron_strata_quantize_q8_1(
+                        x as *const f32,
+                        rows as i64,
+                        hidden as i64,
+                        q8 as *mut c_void,
+                        stream,
+                    );
+                    let status = ffi::neuron_strata_last_error();
+                    if status != 0 {
+                        candle_core::bail!(
+                            "expert activation quantize failed with CUDA status {status}"
+                        );
+                    }
+                    q8
+                }
+            };
             ffi::neuron_strata_expert_grouped(
                 layer.gu_type,
                 layer.d_type,
                 self.n_embd as i64,
                 self.n_ff as i64,
-                device_address(ws.grp_ptr.as_ref().expect("allocated")) as *const u64,
-                device_address(ws.grp_start.as_ref().expect("allocated")) as *const i32,
-                device_address(ws.n_groups.as_ref().expect("allocated")) as *const i32,
-                device_address(ws.ent_dst.as_ref().expect("allocated")) as *const i32,
-                device_address(ws.ent_tok.as_ref().expect("allocated")) as *const i32,
+                grp_ptr as *const u64,
+                grp_start as *const i32,
+                n_groups as *const i32,
+                ent_dst as *const i32,
+                ent_tok as *const i32,
                 cap_groups as i64,
                 entries as i64,
                 q8 as *const c_void,
@@ -2021,8 +2097,32 @@ impl GgufExpertSource {
         ids: u64,
         entries: usize,
     ) -> candle_core::Result<()> {
-        let (Some(routing), Some(_)) = (&self.routing, &self.cache) else {
+        let Some(dst) = self.usage_slot(layer_index, entries)? else {
             return Ok(());
+        };
+        let stream = self.device.cuda_stream().cu_stream() as *mut c_void;
+        // SAFETY: the buffer holds `entries` ids and is not read until the
+        // step has been waited on.
+        let status = unsafe {
+            ffi::neuron_strata_copy_words(
+                dst as *mut u32,
+                ids as *const u32,
+                entries as i32,
+                stream,
+            )
+        };
+        if status != 0 {
+            candle_core::bail!("expert usage copy failed with CUDA status {status}");
+        }
+        Ok(())
+    }
+
+    /// The device address this step's `entries` ids go to for `adapt`,
+    /// marked as written; `None` when the tier does not count usage. The
+    /// caller queues the write on the step's stream.
+    fn usage_slot(&self, layer_index: usize, entries: usize) -> candle_core::Result<Option<u64>> {
+        let (Some(routing), Some(_)) = (&self.routing, &self.cache) else {
+            return Ok(None);
         };
         let mut guard = routing.pending[layer_index].lock().map_err(candle_err)?;
         if guard.as_ref().is_none_or(|p| p.ids.len < entries) {
@@ -2035,23 +2135,9 @@ impl GgufExpertSource {
             });
         }
         let pending = guard.as_mut().expect("set above");
-        let stream = self.device.cuda_stream().cu_stream() as *mut c_void;
-        // SAFETY: the buffer holds `entries` ids and is not read until the
-        // step has been waited on.
-        unsafe {
-            let status = ffi::neuron_strata_copy_words(
-                pending.ids.device as *mut u32,
-                ids as *const u32,
-                entries as i32,
-                stream,
-            );
-            if status != 0 {
-                candle_core::bail!("expert usage copy failed with CUDA status {status}");
-            }
-        }
         pending.entries = entries;
         pending.recorded = true;
-        Ok(())
+        Ok(Some(pending.ids.device))
     }
 
     /// After a captured step's replay: the usage copies it queued are

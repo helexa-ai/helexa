@@ -3,6 +3,7 @@
 // Rust cannot name the C++ layout struct or its default arguments, so
 // every call here takes the expert's formats and rebuilds the layout.
 
+#include <cfloat>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -148,6 +149,133 @@ __global__ void route_groups_kernel(const uint32_t* ids, const float* w, int row
         if (!here) continue;
         ent_dst[pos] = dst;
         ent_tok[pos] = t;
+    }
+}
+
+// One decode token's routing in one warp: the router's top-k, then the
+// plan route_groups_kernel would build from it, then the ids for the
+// expert tier's usage counts. Three launches become one, on the critical
+// path of every MoE layer.
+//
+// The top-k is the vendored router's (`route_topk` and Flash-Next's
+// pinned `route` in native_router.cu) operation for operation: the
+// softmax over all experts, the -FLT_MAX for NaN, the lowest id on a tie,
+// the selected sum accumulated by winning lane, the 6.1e-5 floor. So the
+// ids and weights are its bits. With one token and distinct ids the plan
+// is route_groups_kernel's: an entry's output slot is its expert's rank
+// in ascending id, groups follow ascending id among the experts computed
+// here, one entry each, and misses take arena slots in the same order.
+__device__ __forceinline__ float route_warp_sum(float value) {
+#pragma unroll
+    for (int mask = 16; mask; mask >>= 1) value += __shfl_xor_sync(0xffffffffu, value, mask, 32);
+    return value;
+}
+__device__ __forceinline__ float route_warp_max(float value) {
+#pragma unroll
+    for (int mask = 16; mask; mask >>= 1) value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, mask, 32));
+    return value;
+}
+
+template <int NE, int K>
+__global__ void __launch_bounds__(32) route_plan_one_kernel(
+    const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
+    const unsigned long long* __restrict__ table, const unsigned long long* __restrict__ host_table,
+    unsigned long long arena, unsigned long long blob_bytes, unsigned long long skip,
+    unsigned long long* __restrict__ grp_ptr, int32_t* __restrict__ grp_start, int32_t* __restrict__ n_groups,
+    int32_t* __restrict__ ent_dst, int32_t* __restrict__ ent_tok, float* __restrict__ w_out,
+    unsigned long long* __restrict__ miss_src, int32_t* __restrict__ n_miss, int32_t* __restrict__ owner,
+    uint32_t* __restrict__ usage) {
+    static_assert(NE % 32 == 0 && K <= 32, "experts in whole warps, at most 32 picks");
+    constexpr int V = NE / 32;
+    const int lane = threadIdx.x;
+    float values[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) values[i] = logits[lane + i * 32];
+    float maximum = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < V; ++i) maximum = max(maximum, values[i]);
+    maximum = route_warp_max(maximum);
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        values[i] = expf(values[i] - maximum);
+        sum += values[i];
+    }
+    const float reciprocal = 1.0f / route_warp_sum(sum);
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        values[i] *= reciprocal;
+        if (__isnanf(values[i])) values[i] = -FLT_MAX;
+    }
+    float selected = 0.0f, selected_sum = 0.0f;
+    int mine = -1;   // lane r < K: the expert of rank r
+    for (int rank = 0; rank < K; ++rank) {
+        float best = values[0];
+        int expert = lane;
+#pragma unroll
+        for (int i = 1; i < V; ++i) {
+            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+        }
+        if ((expert & 31) == lane) {
+            values[expert / 32] = -INFINITY;
+            selected_sum += best;
+        }
+        if (rank == lane) {
+            selected = best;
+            mine = expert;
+        }
+    }
+    selected_sum = max(route_warp_sum(selected_sum), 6.103515625e-5f);
+    const float inverse_selected_sum = 1.0f / selected_sum;
+    const float weight = selected * inverse_selected_sum;
+
+    // The plan. Each lane r < K holds one entry; the ranks below come from
+    // comparing ids across the K lanes.
+    const bool entry = lane < K;
+    const unsigned long long at = entry ? table[mine] : 0ull;
+    const bool here = entry && at != skip;
+    const bool miss = here && host_table != nullptr && at == host_table[mine];
+    int dst = 0, g = 0, m = 0;
+#pragma unroll
+    for (int j = 0; j < K; ++j) {
+        const int other = __shfl_sync(0xffffffffu, mine, j);
+        const bool other_here = __shfl_sync(0xffffffffu, here, j);
+        const bool other_miss = __shfl_sync(0xffffffffu, miss, j);
+        const bool below = other < mine;
+        dst += below;
+        g += below && other_here;
+        m += below && other_miss;
+    }
+    const int groups = __popc(__ballot_sync(0xffffffffu, here));
+    const int misses = __popc(__ballot_sync(0xffffffffu, miss));
+    if (entry) {
+        ids[lane] = mine;
+        weights[lane] = weight;
+        w_out[dst] = weight;
+        if (owner != nullptr) owner[dst] = here ? kOwnHere : kOwnOther;
+        if (usage != nullptr) usage[lane] = (uint32_t) mine;
+        if (here) {
+            if (miss) {
+                grp_ptr[g] = arena + (unsigned long long) m * blob_bytes;
+                miss_src[m] = at;
+            } else {
+                grp_ptr[g] = at;
+            }
+            grp_start[g] = g;
+            ent_dst[g] = dst;
+            ent_tok[g] = 0;
+        }
+    }
+    if (lane == 0) {
+        grp_start[groups] = groups;
+        *n_groups = groups;
+        if (n_miss != nullptr) *n_miss = misses;
     }
 }
 
@@ -300,6 +428,27 @@ int neuron_strata_route_groups(const uint32_t* ids, const float* w, int rows, in
     route_groups_kernel<<<1, kRouteThreads, 0, static_cast<cudaStream_t>(stream)>>>(
         ids, w, rows, k, table, host_table, arena, blob_bytes, n_experts, skip, grp_ptr, grp_start, n_groups,
         ent_dst, ent_tok, w_out, miss_src, n_miss, owner);
+    return cudaGetLastError();
+}
+
+int neuron_strata_route_plan_one(const float* logits, int n_experts, int k, int32_t* ids, float* weights,
+                                 const unsigned long long* table, const unsigned long long* host_table,
+                                 unsigned long long arena, unsigned long long blob_bytes, unsigned long long skip,
+                                 unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups, int32_t* ent_dst,
+                                 int32_t* ent_tok, float* w_out, unsigned long long* miss_src, int32_t* n_miss,
+                                 int32_t* owner, uint32_t* usage, void* stream) {
+    const auto st = static_cast<cudaStream_t>(stream);
+    if (n_experts == 512 && k == 10) {
+        route_plan_one_kernel<512, 10><<<1, 32, 0, st>>>(logits, ids, weights, table, host_table, arena, blob_bytes,
+                                                        skip, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, w_out,
+                                                        miss_src, n_miss, owner, usage);
+    } else if (n_experts == 256 && k == 8) {
+        route_plan_one_kernel<256, 8><<<1, 32, 0, st>>>(logits, ids, weights, table, host_table, arena, blob_bytes,
+                                                       skip, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, w_out,
+                                                       miss_src, n_miss, owner, usage);
+    } else {
+        return -1;
+    }
     return cudaGetLastError();
 }
 

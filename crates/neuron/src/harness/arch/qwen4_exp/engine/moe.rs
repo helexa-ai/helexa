@@ -18,7 +18,7 @@ use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr, sys};
 use super::gdn::{self, GdnShapes, check};
 use super::weights::{DeviceTensor, Gguf};
 use crate::cuda::strata as ffi;
-use crate::harness::arch::qwen4_exp::native_experts::GgufExpertSource;
+use crate::harness::arch::qwen4_exp::native_experts::{GgufExpertSource, Route};
 
 const Q8_1_BLOCK_VALUES: usize = 32;
 const Q8_1_BLOCK_BYTES: usize = 36;
@@ -330,13 +330,15 @@ pub fn forward(
             "ffn gr_read",
         )?;
     }
+    // The block input in q8_1, once: the shared expert and the routed
+    // ones both read it.
+    quantize(address(&sc.mixed), s.n_embd, address(&sc.x_q8), stream);
     // The shared expert: on the branch when there is one, so it runs
     // beside the router and the routed experts.
     let sh = match branch {
         Some(b) => b.fork(stream)?,
         None => stream,
     };
-    quantize(address(&sc.mixed), s.n_embd, address(&sc.x_q8), sh);
     mmvq(&w.shared_gate, address(&sc.x_q8), address(&sc.gate), sh);
     mmvq(&w.shared_up, address(&sc.x_q8), address(&sc.up), sh);
     // SAFETY: as above.
@@ -390,30 +392,23 @@ pub fn forward(
             ),
             "router",
         )?;
-        check(
-            ffi::neuron_router_topk(
-                address(&sc.logits) as *const f32,
-                address(&sc.ids) as *mut i32,
-                address(&sc.weights) as *mut f32,
-                m.experts as i32,
-                m.k as i32,
-                stream,
-            ),
-            "router top-k",
-        )?;
     }
+    // The top-k, the group plan and the tier's usage record in one launch.
     experts.launch_routed(
         layer,
         address(&sc.mixed),
-        address(&sc.ids),
-        address(&sc.weights),
+        Some(address(&sc.x_q8)),
+        Route::Logits {
+            logits: address(&sc.logits),
+            ids: address(&sc.ids),
+            weights: address(&sc.weights),
+        },
         1,
         m.k,
         address(&sc.parts),
         address(&sc.w_route),
         stream,
     )?;
-    experts.record_usage(layer, address(&sc.ids), m.k)?;
     if let Some(b) = branch {
         b.join(stream)?;
     }
