@@ -28,6 +28,7 @@ use super::weights::{DeviceTensor, GGML_Q6_K, Gguf};
 use crate::cuda::strata as ffi;
 use crate::harness::arch::qwen4_exp::config::TextConfig;
 use crate::harness::arch::qwen4_exp::native_experts::{GgufExpertSource, trim_default_pool};
+use crate::harness::sampler::{GreedyPick, PenaltyOp};
 
 /// Positions are written for every query-head row the rotary reads.
 const POSITION_SLOTS: usize = 32;
@@ -108,6 +109,32 @@ impl Drop for HostStep {
     }
 }
 
+/// Pinned host memory a kernel reads or writes in place (every
+/// `cudaHostAlloc` allocation is mapped under unified addressing).
+struct Pinned {
+    at: *mut c_void,
+    bytes: usize,
+}
+
+// SAFETY: plain host memory, touched by the device worker between steps.
+unsafe impl Send for Pinned {}
+
+impl Pinned {
+    fn new(bytes: usize) -> Result<Self> {
+        // SAFETY: returns null or `bytes` of pinned host memory.
+        let at = unsafe { ffi::neuron_strata_pinned_alloc(bytes) };
+        ensure!(!at.is_null(), "cannot pin {bytes} bytes");
+        Ok(Self { at, bytes })
+    }
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `neuron_strata_pinned_alloc`, freed once.
+        unsafe { ffi::neuron_strata_pinned_free(self.at) };
+    }
+}
+
 /// A captured segment.
 struct Graph(CudaGraph);
 
@@ -148,6 +175,10 @@ pub struct NativeDecoder {
     residual: [CudaSlice<f32>; 2],
     step: CudaSlice<i32>,
     host_step: HostStep,
+    /// A greedy pick's penalty program and its token, read and written
+    /// by the pick kernel in place.
+    pick_ops: Pinned,
+    pick_out: Pinned,
     vocab: usize,
     prefill: Option<Prefill>,
     /// Prompt buffers' sizes besides the ring, `(cap, bytes)` by `cap`:
@@ -370,6 +401,8 @@ impl NativeDecoder {
             ],
             step: device.alloc_zeros::<i32>(STEP_SLOTS)?,
             host_step: HostStep(host),
+            pick_ops: Pinned::new(64 * std::mem::size_of::<PenaltyOp>())?,
+            pick_out: Pinned::new(4)?,
             vocab: cfg.vocab_size,
             prefill: None,
             cut: None,
@@ -1205,6 +1238,47 @@ impl NativeDecoder {
     /// The logits of the last step (waits for it).
     pub fn logits(&self) -> Result<Vec<f32>> {
         Ok(self.device.clone_dtoh(&self.logits)?)
+    }
+
+    /// The last step's greedy token (waits for it): `pick`'s penalties
+    /// applied to the logits, then their argmax, as the host sampler
+    /// draws it. Only the token crosses the bus. Leaves the logits
+    /// penalised, so [`Self::logits`] is no longer the step's.
+    pub fn pick_greedy(&mut self, pick: &GreedyPick) -> Result<u32> {
+        let size = std::mem::size_of::<PenaltyOp>();
+        if self.pick_ops.bytes < pick.ops.len() * size {
+            self.pick_ops = Pinned::new(pick.ops.len().next_power_of_two() * size)?;
+        }
+        // SAFETY: the buffer holds `pick.ops`, and no kernel reads it: the
+        // last pick waited for its kernel.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                pick.ops.as_ptr(),
+                self.pick_ops.at.cast::<PenaltyOp>(),
+                pick.ops.len(),
+            )
+        };
+        // SAFETY: the logits hold `vocab` f32; the program and the token
+        // are pinned buffers of the sizes given, untouched until the
+        // stream has passed the kernel.
+        unsafe {
+            check(
+                ffi::neuron_greedy_pick(
+                    address(&self.logits) as *mut f32,
+                    i32::try_from(self.vocab)?,
+                    self.pick_ops.at,
+                    i32::try_from(pick.ops.len())?,
+                    pick.repeat,
+                    self.pick_out.at.cast(),
+                    self.stream(),
+                ),
+                "greedy pick",
+            )?;
+        }
+        self.device.cuda_stream().synchronize()?;
+        // SAFETY: the kernel wrote one i32 there and has finished.
+        let at = unsafe { std::ptr::read_volatile(self.pick_out.at.cast::<i32>()) };
+        u32::try_from(at).with_context(|| format!("greedy pick gave {at}"))
     }
 
     /// The layer that carries PLE.

@@ -32,6 +32,11 @@ path = "src/bin/engine_step_probe.rs"
 required-features = ["strata-kernels"]
 
 [[bin]]
+name = "neuron-greedy-pick-probe"
+path = "src/bin/greedy_pick_probe.rs"
+required-features = ["strata-kernels"]
+
+[[bin]]
 name = "neuron-mtp-probe"
 path = "src/bin/mtp_probe.rs"
 

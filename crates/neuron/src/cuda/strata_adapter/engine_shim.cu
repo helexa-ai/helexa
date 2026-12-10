@@ -195,6 +195,76 @@ __global__ void __launch_bounds__(256) decode_attn_kernel(const float* q, const 
     }
 }
 
+// A greedy decode step's token, drawn where the logits are. `ops` is the
+// host's penalty program (`PenaltyOp` in sampler.rs), read in place from
+// pinned host memory: each listed logit gets the repetition penalty when
+// `repeat` is set (a non-negative value divided, a negative one
+// multiplied), then `sub` subtracted, with the host's IEEE arithmetic
+// (no fused multiply-add). The penalised logits are then reduced to
+// candle's argmax: the first index of the maximum, a NaN never winning,
+// and index 0 when the first value is NaN. One block: the program's
+// writes are visible to the scan after the barrier.
+struct PenaltyOp {
+    uint32_t index;
+    uint32_t repeat;
+    float sub;
+};
+
+constexpr int kPickThreads = 1024;
+
+__device__ __forceinline__ bool pick_better(float x, int i, float best, int at) {
+    return x > best || (x == best && i < at);
+}
+
+__global__ void __launch_bounds__(kPickThreads)
+greedy_pick_kernel(float* logits, int vocab, const PenaltyOp* ops, int n_ops, float repeat, int* out) {
+    for (int j = threadIdx.x; j < n_ops; j += kPickThreads) {
+        const PenaltyOp op = ops[j];
+        if (op.index >= static_cast<uint32_t>(vocab)) continue;
+        float x = logits[op.index];
+        if (op.repeat) x = x >= 0.0f ? __fdiv_rn(x, repeat) : __fmul_rn(x, repeat);
+        logits[op.index] = __fsub_rn(x, op.sub);
+    }
+    __syncthreads();
+    // -inf with no index: any value, -inf included, takes its place.
+    float best = -__int_as_float(0x7f800000);
+    int at = 0x7fffffff;
+    for (int i = threadIdx.x; i < vocab; i += kPickThreads) {
+        const float x = logits[i];
+        if (pick_better(x, i, best, at)) {
+            best = x;
+            at = i;
+        }
+    }
+    for (int d = 16; d > 0; d >>= 1) {
+        const float x = __shfl_down_sync(0xffffffffu, best, d);
+        const int i = __shfl_down_sync(0xffffffffu, at, d);
+        if (pick_better(x, i, best, at)) {
+            best = x;
+            at = i;
+        }
+    }
+    __shared__ float bests[kPickThreads / 32];
+    __shared__ int ats[kPickThreads / 32];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (lane == 0) {
+        bests[warp] = best;
+        ats[warp] = at;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w = 1; w < kPickThreads / 32; ++w) {
+            if (pick_better(bests[w], ats[w], best, at)) {
+                best = bests[w];
+                at = ats[w];
+            }
+        }
+        // candle's scan starts from the first value and only moves on a
+        // strictly greater one, so a NaN there is never left.
+        *out = (vocab == 0 || logits[0] != logits[0]) ? 0 : at;
+    }
+}
+
 // `dst` = `times` copies of the `n`-float row `src` (the embedding into
 // every residual stream).
 __global__ void repeat_row_kernel(const float* src, float* dst, int n, int times) {
@@ -473,6 +543,14 @@ int neuron_norm_rope(const float* x, int in_stride, const float* gamma, float* o
 int neuron_embed_rows(int ggml_type, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok,
                       int64_t n_embd, float* out, void* stream) {
     return guarded([&] { k::iq_embed_rows(ggml_type, table, row_bytes, tokens, n_tok, n_embd, out, stream); });
+}
+
+int neuron_greedy_pick(float* logits, int vocab, const void* ops, int n_ops, float repeat, int* out,
+                       void* stream) {
+    return guarded([&] {
+        greedy_pick_kernel<<<1, kPickThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+            logits, vocab, static_cast<const PenaltyOp*>(ops), n_ops, repeat, out);
+    });
 }
 
 int neuron_repeat_row(const float* src, float* dst, int n, int times, void* stream) {

@@ -1295,6 +1295,28 @@ impl ModelArch {
         squeeze_to_vocab(&raw)
     }
 
+    /// [`Self::forward`] for a greedy draw: the token, when the arch can
+    /// pick it beside the logits (`pick` applied there), the `[V]`
+    /// logits to draw it from otherwise.
+    pub fn forward_greedy(
+        &mut self,
+        input: &Tensor,
+        offset: usize,
+        pick: &super::sampler::GreedyPick,
+    ) -> Result<super::sampler::Next<Tensor>> {
+        use super::sampler::Next;
+        match self {
+            ModelArch::Qwen4Exp(m) => {
+                let _native = m.enter_native();
+                Ok(match m.forward_greedy(input, offset, pick)? {
+                    Next::Logits(raw) => Next::Logits(squeeze_to_vocab(&raw)?),
+                    Next::Token(t) => Next::Token(t),
+                })
+            }
+            _ => Ok(Next::Logits(self.forward(input, offset)?)),
+        }
+    }
+
     /// Reset the KV cache before each new request so we don't attend
     /// over a previous request's tokens. Some architectures have an
     /// in-place reset; Llama needs a Cache rebuild (held inline in
@@ -2445,6 +2467,16 @@ async fn acquire_pool_lock<'a>(
     }
 }
 
+/// The penalties a request's sampling parameters ask for.
+fn penalties_of(sampling: &super::sampling::SamplingParams) -> Penalties {
+    Penalties {
+        repeat: sampling.repeat_penalty,
+        repeat_last_n: sampling.repeat_last_n,
+        presence: sampling.presence_penalty,
+        frequency: sampling.frequency_penalty,
+    }
+}
+
 /// Apply the repetition penalty (if any) to the prediction logits and
 /// then sample. Centralises the prefill / generation-loop call sites
 /// so they share identical sampling behaviour.
@@ -2469,19 +2501,73 @@ pub(crate) fn sample_with_penalty(
     // thinking is presence_penalty (0..2, 1.5 when severe) — not a wider
     // window. The sampler applies them to the few tokens they touch
     // without copying the vocabulary's logits.
-    let penalties = Penalties {
-        repeat: sampling.repeat_penalty,
-        repeat_last_n: sampling.repeat_last_n,
-        presence: sampling.presence_penalty,
-        frequency: sampling.frequency_penalty,
-    };
-    let sampled = logits_processor.sample_penalised(logits, history, &penalties)?;
+    let sampled = logits_processor.sample_penalised(logits, history, &penalties_of(sampling))?;
     // The reasoning budget governs which token is *emitted*, not which
     // is sampled: over budget inside a think block, the model gets its
     // own close marker so it transitions to answering (#223).
     Ok(match governor {
         Some(g) => g.govern(sampled),
         None => sampled,
+    })
+}
+
+/// One decode step on the device worker, and the token drawn from it.
+///
+/// A greedy sampler sends its penalty program with the step, so a model
+/// that can draw on the device returns the token alone and the
+/// vocabulary's logits never cross the bus; any other sampler, and any
+/// model that cannot, gets the logits back and draws here as always.
+/// Either way the token is the one [`sample_with_penalty`] would give.
+/// `what` names the call site in the warning a failed draw logs, and the
+/// time spent drawing on the host is added to `drawing`.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+async fn worker_decode_step(
+    worker: &super::device_worker::DeviceWorkerHandle,
+    handle: super::device_worker::ArchHandle,
+    token: u32,
+    offset: usize,
+    history: &[u32],
+    logits_processor: &mut Sampler,
+    sampling: &super::sampling::SamplingParams,
+    governor: Option<&mut super::reasoning_budget::ReasoningGovernor>,
+    step: usize,
+    what: &str,
+    drawing: &mut std::time::Duration,
+) -> Result<u32> {
+    use super::sampler::{GreedyPick, Next};
+    let logits_vec = if logits_processor.is_greedy() {
+        let pick = GreedyPick::new(&penalties_of(sampling), history);
+        match worker
+            .forward_greedy(handle, vec![token], offset, pick)
+            .await
+            .map_err(|e| anyhow::anyhow!("decode step {step}: {e:#}"))?
+        {
+            Next::Token(t) => {
+                return Ok(match governor {
+                    Some(g) => g.govern(t),
+                    None => t,
+                });
+            }
+            Next::Logits(v) => v,
+        }
+    } else {
+        worker
+            .forward_logits(handle, vec![token], offset)
+            .await
+            .map_err(|e| anyhow::anyhow!("decode step {step}: {e:#}"))?
+    };
+    let started = std::time::Instant::now();
+    let logits = cpu_logits(logits_vec)?;
+    let drawn = sample_with_penalty(&logits, history, logits_processor, sampling, governor);
+    *drawing += started.elapsed();
+    drawn.inspect_err(|_| {
+        let health = logits_health(&logits);
+        tracing::warn!(
+            step,
+            ?health,
+            "{what}: decode sample failed; logits unhealthy"
+        );
     })
 }
 
@@ -8002,30 +8088,22 @@ async fn run_inference_with_images_via_worker(
     }
     generated.push(next_token);
 
+    let mut drawing = std::time::Duration::ZERO;
     for index in 0..max_new.saturating_sub(1) {
-        let logits_vec = worker
-            .forward_logits(handle, vec![next_token], prompt_len + index)
-            .await
-            .map_err(|e| anyhow::anyhow!("decode step {index}: {e:#}"))?;
-        let logits = cpu_logits(logits_vec)?;
-        next_token = match sample_with_penalty(
-            &logits,
+        next_token = worker_decode_step(
+            &worker,
+            handle,
+            next_token,
+            prompt_len + index,
             &generated,
             &mut logits_processor,
             &sampling,
             governor.as_mut(),
-        ) {
-            Ok(t) => t,
-            Err(e) => {
-                let health = logits_health(&logits);
-                tracing::warn!(
-                    step = index,
-                    ?health,
-                    "chat_completion (worker, vision): decode sample failed; logits unhealthy"
-                );
-                return Err(e);
-            }
-        };
+            index,
+            "chat_completion (worker, vision)",
+            &mut drawing,
+        )
+        .await?;
         if Some(next_token) == eos_id {
             return Ok((generated, "stop".into()));
         }
@@ -8454,30 +8532,22 @@ async fn run_inference_via_worker(
         finish_reason = "stop";
     } else {
         generated.push(next_token);
+        let mut drawing = std::time::Duration::ZERO;
         for index in 0..max_new.saturating_sub(1) {
-            let logits_vec = worker
-                .forward_logits(handle, vec![next_token], prompt_len + index)
-                .await
-                .map_err(|e| anyhow::anyhow!("decode step {index}: {e:#}"))?;
-            let logits = cpu_logits(logits_vec)?;
-            next_token = match sample_with_penalty(
-                &logits,
+            next_token = worker_decode_step(
+                &worker,
+                handle,
+                next_token,
+                prompt_len + index,
                 &generated,
                 &mut logits_processor,
                 &sampling,
                 governor.as_mut(),
-            ) {
-                Ok(t) => t,
-                Err(e) => {
-                    let health = logits_health(&logits);
-                    tracing::warn!(
-                        step = index,
-                        ?health,
-                        "chat_completion (worker): decode sample failed; logits unhealthy"
-                    );
-                    return Err(e);
-                }
-            };
+                index,
+                "chat_completion (worker)",
+                &mut drawing,
+            )
+            .await?;
             if Some(next_token) == eos_id {
                 finish_reason = "stop";
                 break;
@@ -8762,33 +8832,22 @@ async fn stream_inference_via_worker(
 
     for index in 0..max_new.saturating_sub(1) {
         let t_forward = std::time::Instant::now();
-        let logits_vec = worker
-            .forward_logits(handle, vec![next_token], prompt_len + index)
-            .await
-            .map_err(|e| anyhow::anyhow!("decode step {index}: {e:#}"))?;
-        phase_forward += t_forward.elapsed();
-
-        let t_sample = std::time::Instant::now();
-        let logits = cpu_logits(logits_vec)?;
-        next_token = match sample_with_penalty(
-            &logits,
+        let sampled_before = phase_sample;
+        next_token = worker_decode_step(
+            &worker,
+            handle,
+            next_token,
+            prompt_len + index,
             &all_tokens,
             &mut logits_processor,
             &sampling,
             governor.as_mut(),
-        ) {
-            Ok(t) => t,
-            Err(e) => {
-                let health = logits_health(&logits);
-                tracing::warn!(
-                    step = index,
-                    ?health,
-                    "chat_completion (stream/worker): decode sample failed; logits unhealthy"
-                );
-                return Err(e);
-            }
-        };
-        phase_sample += t_sample.elapsed();
+            index,
+            "chat_completion (stream/worker)",
+            &mut phase_sample,
+        )
+        .await?;
+        phase_forward += t_forward.elapsed() - (phase_sample - sampled_before);
         if Some(next_token) == eos_id {
             finish_reason = FinishReason::Stop;
             break;
