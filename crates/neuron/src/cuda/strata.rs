@@ -524,6 +524,18 @@ kernels! {
         out: *mut f32,
         stream: *mut c_void,
     ) -> i32;
+    /// A greedy step's token from `logits` (`vocab` f32, penalised in
+    /// place): `n_ops` `PenaltyOp`s at `ops` and the token at `out`,
+    /// both pinned host memory the kernel reads and writes directly.
+    pub fn neuron_greedy_pick(
+        logits: *mut f32,
+        vocab: i32,
+        ops: *const c_void,
+        n_ops: i32,
+        repeat: f32,
+        out: *mut i32,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn neuron_repeat_row(
         src: *const f32,
         dst: *mut f32,

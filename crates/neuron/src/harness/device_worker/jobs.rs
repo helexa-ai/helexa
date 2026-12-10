@@ -227,6 +227,16 @@ pub enum Job {
         offset: usize,
         reply: oneshot::Sender<Result<Vec<f32>>>,
     },
+    /// `ForwardLogits` for a greedy draw: the token, when the model can
+    /// pick it beside the logits with `pick`, the logits otherwise, so
+    /// a decode step need not bring the vocabulary's logits back.
+    ForwardGreedy {
+        handle: ArchHandle,
+        tokens: Vec<u32>,
+        offset: usize,
+        pick: crate::harness::sampler::GreedyPick,
+        reply: oneshot::Sender<Result<crate::harness::sampler::Next<Vec<f32>>>>,
+    },
     /// `ForwardLogits` over a prompt from `offset`, in one pass, keeping
     /// what a prefix snapshot of its first `cut` cells needs (#433).
     /// `None`: the model cannot, and the caller prefills the two parts

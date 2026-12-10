@@ -696,6 +696,25 @@ impl DeviceWorkerHandle {
         }
     }
 
+    /// [`Job::ForwardGreedy`]: the next token when the model picks it
+    /// on the device, else the logits to draw it from.
+    pub async fn forward_greedy(
+        &self,
+        handle: ArchHandle,
+        tokens: Vec<u32>,
+        offset: usize,
+        pick: crate::harness::sampler::GreedyPick,
+    ) -> Result<crate::harness::sampler::Next<Vec<f32>>, WorkerError> {
+        self.ask(|reply| Job::ForwardGreedy {
+            handle,
+            tokens,
+            offset,
+            pick,
+            reply,
+        })
+        .await
+    }
+
     /// [`Job::ForwardLogitsCut`]: a prompt from `offset` in one pass,
     /// keeping its cut at `cut` cells; `None` when the model cannot.
     pub async fn forward_logits_cut(

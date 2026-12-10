@@ -42,6 +42,7 @@ use std::sync::Arc;
 use crate::harness::arch::qwen3_5::proj::{Proj, load_proj};
 use crate::harness::arch::qwen3_5::rope::{self, RotaryEmbedding};
 use crate::harness::arch::qwen3_5::vision::{VisionConfig, VisionTower};
+use crate::harness::sampler::{GreedyPick, Next};
 
 use super::config::{Config, TextConfig};
 use super::decoder::DecoderLayer;
@@ -497,11 +498,35 @@ impl Qwen4ExpForCausalLM {
     /// Logits for the **last** position, `(B, 1, vocab)`.
     pub fn forward(&mut self, input_ids: &Tensor, offset: usize) -> Result<Tensor> {
         #[cfg(feature = "strata-kernels")]
-        if let Some(logits) = self.native_forward(input_ids, offset)? {
-            return Ok(logits);
+        if let Some(next) = self.native_forward(input_ids, offset, None)? {
+            return match next {
+                Next::Logits(logits) => Ok(logits),
+                Next::Token(_) => {
+                    anyhow::bail!("the native engine picked a token no one asked for")
+                }
+            };
         }
         self.need_layers("this forward")?;
         Ok(self.forward_inner(input_ids, offset)?.0)
+    }
+
+    /// [`Self::forward`] for a greedy draw: the token itself when the
+    /// native engine decodes this step (`pick` applied beside the logits,
+    /// which then never leave the device), the logits otherwise.
+    pub fn forward_greedy(
+        &mut self,
+        input_ids: &Tensor,
+        offset: usize,
+        pick: &GreedyPick,
+    ) -> Result<Next<Tensor>> {
+        #[cfg(feature = "strata-kernels")]
+        if let Some(next) = self.native_forward(input_ids, offset, Some(pick))? {
+            return Ok(next);
+        }
+        #[cfg(not(feature = "strata-kernels"))]
+        let _ = pick;
+        self.need_layers("this forward")?;
+        Ok(Next::Logits(self.forward_inner(input_ids, offset)?.0))
     }
 
     /// PLE's rolling conv context as candle holds it, `(1, channels, 9)`,
@@ -743,11 +768,16 @@ impl Qwen4ExpForCausalLM {
     /// is not one for it. The first after a prefill hands candle's state
     /// to the engine; PLE's contribution still comes from candle's block.
     #[cfg(feature = "strata-kernels")]
-    fn native_forward(&mut self, input_ids: &Tensor, offset: usize) -> Result<Option<Tensor>> {
+    fn native_forward(
+        &mut self,
+        input_ids: &Tensor,
+        offset: usize,
+        pick: Option<&GreedyPick>,
+    ) -> Result<Option<Next<Tensor>>> {
         let Some(mut native) = self.native.take() else {
             return Ok(None);
         };
-        let out = self.native_step(&mut native, input_ids, offset);
+        let out = self.native_step(&mut native, input_ids, offset, pick);
         self.native = Some(native);
         out
     }
@@ -758,7 +788,8 @@ impl Qwen4ExpForCausalLM {
         native: &mut NativeDecode,
         input_ids: &Tensor,
         offset: usize,
-    ) -> Result<Option<Tensor>> {
+        pick: Option<&GreedyPick>,
+    ) -> Result<Option<Next<Tensor>>> {
         if !native.enabled {
             return Ok(None);
         }
@@ -772,7 +803,7 @@ impl Qwen4ExpForCausalLM {
         {
             return self
                 .native_prefill(native, input_ids, offset, chunk)
-                .map(Some);
+                .map(|logits| Some(Next::Logits(logits)));
         }
         ensure!(
             !native.only || (batch == 1 && seq_len == 1),
@@ -831,15 +862,18 @@ impl Qwen4ExpForCausalLM {
         dec.adapt()?;
         dec.run_step()?;
         native.len = offset + 1;
+        if let Some(pick) = pick {
+            return Ok(Some(Next::Token(dec.pick_greedy(pick)?)));
+        }
         let logits = dec.logits()?;
         let vocab = logits.len();
         // On the host, where the engine left them: the caller samples
         // there, so a device tensor would only cross the bus twice more.
-        Ok(Some(Tensor::from_vec(
+        Ok(Some(Next::Logits(Tensor::from_vec(
             logits,
             (1, 1, vocab),
             &candle_core::Device::Cpu,
-        )?))
+        )?)))
     }
 
     /// A text prompt chunk on the native prefill (#428). The engine takes

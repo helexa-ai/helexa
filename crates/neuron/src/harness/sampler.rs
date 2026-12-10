@@ -48,6 +48,13 @@ impl Sampler {
         }
     }
 
+    /// Whether every draw is the penalised logits' argmax: then the
+    /// draw can be made wherever the logits are, with
+    /// [`Penalties::program`], and consumes no randomness.
+    pub fn is_greedy(&self) -> bool {
+        matches!(self.sampling, Sampling::ArgMax)
+    }
+
     /// The next token from `logits` (the vocabulary's, any float dtype).
     pub fn sample(&mut self, logits: &Tensor) -> Result<u32> {
         self.sample_penalised(logits, &[], &Penalties::NONE)
@@ -157,24 +164,35 @@ impl Penalties {
     /// on what that left, the order and arithmetic of applying candle's
     /// `apply_repeat_penalty` and then the sequence penalties to a copy.
     fn swaps(&self, raw: &[f32], history: &[u32]) -> Vec<(usize, f32)> {
-        let mut swaps: std::collections::BTreeMap<usize, f32> = Default::default();
+        self.program(history, raw.len())
+            .iter()
+            .map(|op| {
+                let i = op.index as usize;
+                (i, op.apply(raw[i], self.repeat))
+            })
+            .collect()
+    }
+
+    /// What the penalties do to which logits, sorted by index and each
+    /// index once: which tokens the window's repetition penalty divides
+    /// or multiplies, and what the sequence penalties then subtract.
+    /// It depends only on the history, so it can be built where the
+    /// history is and applied where the logits are.
+    pub fn program(&self, history: &[u32], vocab: usize) -> Vec<PenaltyOp> {
+        let mut ops: std::collections::BTreeMap<u32, PenaltyOp> = Default::default();
         if history.is_empty() {
             return Vec::new();
         }
         if (self.repeat - 1.0).abs() >= f32::EPSILON && self.repeat_last_n > 0 {
             let start = history.len().saturating_sub(self.repeat_last_n);
             for &t in &history[start..] {
-                let i = t as usize;
-                if i >= raw.len() || swaps.contains_key(&i) {
-                    continue;
+                if (t as usize) < vocab {
+                    ops.entry(t).or_insert(PenaltyOp {
+                        index: t,
+                        repeat: 1,
+                        sub: 0.0,
+                    });
                 }
-                let x = raw[i];
-                let x = if x >= 0.0 {
-                    x / self.repeat
-                } else {
-                    x * self.repeat
-                };
-                swaps.insert(i, x);
             }
         }
         if self.presence != 0.0 || self.frequency != 0.0 {
@@ -183,15 +201,74 @@ impl Penalties {
                 *counts.entry(t).or_insert(0.0) += 1.0;
             }
             for (t, count) in counts {
-                let i = t as usize;
-                if i >= raw.len() {
-                    continue;
+                if (t as usize) < vocab {
+                    ops.entry(t)
+                        .or_insert(PenaltyOp {
+                            index: t,
+                            repeat: 0,
+                            sub: 0.0,
+                        })
+                        .sub = self.frequency * count + self.presence;
                 }
-                let x = swaps.get(&i).copied().unwrap_or(raw[i]);
-                swaps.insert(i, x - (self.frequency * count + self.presence));
             }
         }
-        swaps.into_iter().collect()
+        ops.into_values().collect()
+    }
+}
+
+/// A greedy draw to be made where the logits are: the penalty program
+/// over the history and the repetition penalty it divides or multiplies
+/// by. The token it gives is [`Sampler::sample_penalised`]'s for an
+/// `ArgMax` sampler.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GreedyPick {
+    pub ops: Vec<PenaltyOp>,
+    pub repeat: f32,
+}
+
+impl GreedyPick {
+    /// The pick `penalties` make over `history`, for any vocabulary:
+    /// whoever applies it skips the tokens past its own.
+    pub fn new(penalties: &Penalties, history: &[u32]) -> Self {
+        Self {
+            ops: penalties.program(history, usize::MAX),
+            repeat: penalties.repeat,
+        }
+    }
+}
+
+/// What a step gave: the token, when it could be drawn beside the
+/// logits, or the logits to draw it from.
+#[derive(Debug)]
+pub enum Next<L> {
+    Token(u32),
+    Logits(L),
+}
+
+/// One logit's penalties, as [`Penalties::program`] lays them out: the
+/// repetition penalty when `repeat` is 1, then `sub` subtracted. A `sub`
+/// of zero leaves every value as it was, so it needs no flag. The layout
+/// is a kernel argument's, three 4-byte fields.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PenaltyOp {
+    pub index: u32,
+    pub repeat: u32,
+    pub sub: f32,
+}
+
+impl PenaltyOp {
+    /// `x` penalised, with the arithmetic a device applying this op must
+    /// repeat exactly (no fused multiply-add, IEEE division).
+    pub fn apply(&self, x: f32, repeat: f32) -> f32 {
+        let x = if self.repeat == 0 {
+            x
+        } else if x >= 0.0 {
+            x / repeat
+        } else {
+            x * repeat
+        };
+        x - self.sub
     }
 }
 

@@ -339,6 +339,17 @@ pub(crate) fn run(device_index: u32, rx: Receiver<Job>, poisoned: Arc<AtomicBool
                 }
                 let _ = reply.send(result);
             }
+            Job::ForwardGreedy {
+                handle,
+                tokens,
+                offset,
+                pick,
+                reply,
+            } => {
+                let result = forward_greedy(&mut state, handle, &tokens, offset, &pick);
+                trace_device_pool(&state, "forward", tokens.len());
+                let _ = reply.send(result);
+            }
             Job::ForwardLogitsCut {
                 handle,
                 tokens,
@@ -2312,6 +2323,33 @@ fn forward_logits(
     Ok(values)
 }
 
+/// [`Job::ForwardGreedy`]: [`forward_logits`], or only the token when
+/// the model picks it on the device.
+fn forward_greedy(
+    state: &mut DeviceWorkerState,
+    handle: ArchHandle,
+    tokens: &[u32],
+    offset: usize,
+    pick: &crate::harness::sampler::GreedyPick,
+) -> anyhow::Result<crate::harness::sampler::Next<Vec<f32>>> {
+    use crate::harness::sampler::Next;
+    use candle_core::{DType, Tensor};
+    let input = Tensor::new(tokens, &state.device)?.unsqueeze(0)?;
+    let arch = state
+        .models
+        .get_mut(&handle)
+        .ok_or_else(|| anyhow::anyhow!("ForwardGreedy: no model for handle {}", handle.0))?;
+    Ok(match arch.forward_greedy(&input, offset, pick)? {
+        Next::Token(t) => Next::Token(t),
+        Next::Logits(logits) => Next::Logits(
+            logits
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?,
+        ),
+    })
+}
+
 /// [`Job::ForwardLogitsCut`]: the prompt in one pass, keeping its cut.
 fn forward_logits_cut(
     state: &mut DeviceWorkerState,
@@ -2659,6 +2697,9 @@ fn drain_poisoned(job: Job, device_index: u32) {
             let _ = reply.send(Err(err()));
         }
         Job::AssembleKvBatch { reply, .. } => {
+            let _ = reply.send(Err(err()));
+        }
+        Job::ForwardGreedy { reply, .. } => {
             let _ = reply.send(Err(err()));
         }
         Job::ForwardLogitsCut { reply, .. } => {
