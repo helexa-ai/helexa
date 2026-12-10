@@ -19,6 +19,7 @@ use anyhow::{Result, ensure};
 use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr};
 use candle_core::{CudaDevice, DType, Tensor};
 
+use super::branch::Branch;
 use super::gdn::{self, GdnShapes, PendingWrite, check};
 use super::weights::{DeviceTensor, Gguf};
 use crate::cuda::strata as ffi;
@@ -557,6 +558,7 @@ pub fn forward(
     qsa_step: u64,
     pending: Option<PendingWrite>,
     residual: u64,
+    branch: Option<&Branch>,
     stream: *mut c_void,
 ) -> Result<PendingWrite> {
     let n_embd = s.n_embd as i64;
@@ -581,6 +583,114 @@ pub fn forward(
             address(&sc.x_q8),
             address(&sc.q8_cnt),
             stream,
+        )?;
+    }
+    let step = qsa_step as *const i32;
+    // The indexer reads only the block input, and its selection is the
+    // one thing attention needs from it: with a branch it runs beside the
+    // q/k/v projections and the cache append, as upstream's decode
+    // overlaps them, and meets them at the attention.
+    let side = match branch {
+        Some(b) => b.fork(stream)?,
+        None => stream,
+    };
+    // SAFETY: as above; the side stream only writes the indexer's own
+    // cache and scratch, which nothing on `stream` touches before the
+    // join.
+    unsafe {
+        check(
+            ffi::neuron_bf16_gemv(
+                address(&sc.mixed) as *const f32,
+                w.index_k.address() as *const u16,
+                address(&sc.index_key) as *mut f32,
+                n_embd,
+                a.index_dim as i64,
+                side,
+            ),
+            "indexer key",
+        )?;
+        // The raw key, kept for a hand-back to candle.
+        check(
+            ffi::neuron_append_rows(
+                address(&sc.index_key) as *const f32,
+                std::ptr::null(),
+                address(&cache.index_keys) as *mut f32,
+                std::ptr::null_mut(),
+                pos,
+                a.index_dim as i32,
+                side,
+            ),
+            "indexer raw key",
+        )?;
+        check(
+            ffi::neuron_qsa_indexer_append(
+                address(&sc.index_key) as *const f32,
+                step,
+                // Strata's base must be aligned and non-negative, which an
+                // image's shift is not: blocks are rotated at their index
+                // here and shifted on below.
+                0,
+                w.index_k_norm.address() as *const f32,
+                s.eps,
+                address(&cache.tail) as *mut f32,
+                address(&cache.dead) as *mut f32,
+                address(&cache.pooled) as *mut f32,
+                address(&cache.block_pos) as *mut i32,
+                a.max_len as i64,
+                side,
+            ),
+            "indexer append",
+        )?;
+        if a.rope_delta != 0 {
+            check(
+                ffi::neuron_qsa_block_shift(
+                    address(&cache.pooled) as *mut f32,
+                    step,
+                    a.rope_delta,
+                    side,
+                ),
+                "indexer block shift",
+            )?;
+        }
+        check(
+            ffi::neuron_bf16_gemv(
+                address(&sc.mixed) as *const f32,
+                w.index_q.address() as *const u16,
+                address(&sc.index_q_raw) as *mut f32,
+                n_embd,
+                (INDEX_HEADS * a.index_dim) as i64,
+                side,
+            ),
+            "indexer query",
+        )?;
+        check(
+            ffi::neuron_norm_rope(
+                address(&sc.index_q_raw) as *const f32,
+                a.index_dim as i32,
+                w.index_q_norm.address() as *const f32,
+                address(&sc.index_q) as *mut f32,
+                INDEX_HEADS as i32,
+                a.index_dim as i32,
+                a.n_rot as i32,
+                s.eps,
+                pos,
+                side,
+            ),
+            "indexer query norm + rope",
+        )?;
+        check(
+            ffi::neuron_qsa_select(
+                address(&cache.pooled) as *const f32,
+                address(&cache.dead) as *const f32,
+                address(&sc.index_q) as *const f32,
+                step,
+                a.max_blocks() as i64,
+                a.cap as i64,
+                address(&sc.scores) as *mut f32,
+                address(&sc.ids) as *mut i32,
+                side,
+            ),
+            "QSA selection",
         )?;
     }
     mmvq(&w.q, address(&sc.x_q8), address(&sc.q_raw), stream);
@@ -620,18 +730,6 @@ pub fn forward(
             "k norm + rope",
         )?;
         check(
-            ffi::neuron_bf16_gemv(
-                address(&sc.mixed) as *const f32,
-                w.index_k.address() as *const u16,
-                address(&sc.index_key) as *mut f32,
-                n_embd,
-                a.index_dim as i64,
-                stream,
-            ),
-            "indexer key",
-        )?;
-        let step = qsa_step as *const i32;
-        check(
             ffi::neuron_qsa_kv_append(
                 &cache.kv(),
                 address(&cache.page_table) as *const i32,
@@ -642,89 +740,9 @@ pub fn forward(
             ),
             "kv append",
         )?;
-        // The raw key, kept for a hand-back to candle.
-        check(
-            ffi::neuron_append_rows(
-                address(&sc.index_key) as *const f32,
-                std::ptr::null(),
-                address(&cache.index_keys) as *mut f32,
-                std::ptr::null_mut(),
-                pos,
-                a.index_dim as i32,
-                stream,
-            ),
-            "indexer raw key",
-        )?;
-        check(
-            ffi::neuron_qsa_indexer_append(
-                address(&sc.index_key) as *const f32,
-                step,
-                // Strata's base must be aligned and non-negative, which an
-                // image's shift is not: blocks are rotated at their index
-                // here and shifted on below.
-                0,
-                w.index_k_norm.address() as *const f32,
-                s.eps,
-                address(&cache.tail) as *mut f32,
-                address(&cache.dead) as *mut f32,
-                address(&cache.pooled) as *mut f32,
-                address(&cache.block_pos) as *mut i32,
-                a.max_len as i64,
-                stream,
-            ),
-            "indexer append",
-        )?;
-        if a.rope_delta != 0 {
-            check(
-                ffi::neuron_qsa_block_shift(
-                    address(&cache.pooled) as *mut f32,
-                    step,
-                    a.rope_delta,
-                    stream,
-                ),
-                "indexer block shift",
-            )?;
+        if let Some(b) = branch {
+            b.join(stream)?;
         }
-        check(
-            ffi::neuron_bf16_gemv(
-                address(&sc.mixed) as *const f32,
-                w.index_q.address() as *const u16,
-                address(&sc.index_q_raw) as *mut f32,
-                n_embd,
-                (INDEX_HEADS * a.index_dim) as i64,
-                stream,
-            ),
-            "indexer query",
-        )?;
-        check(
-            ffi::neuron_norm_rope(
-                address(&sc.index_q_raw) as *const f32,
-                a.index_dim as i32,
-                w.index_q_norm.address() as *const f32,
-                address(&sc.index_q) as *mut f32,
-                INDEX_HEADS as i32,
-                a.index_dim as i32,
-                a.n_rot as i32,
-                s.eps,
-                pos,
-                stream,
-            ),
-            "indexer query norm + rope",
-        )?;
-        check(
-            ffi::neuron_qsa_select(
-                address(&cache.pooled) as *const f32,
-                address(&cache.dead) as *const f32,
-                address(&sc.index_q) as *const f32,
-                step,
-                a.max_blocks() as i64,
-                a.cap as i64,
-                address(&sc.scores) as *mut f32,
-                address(&sc.ids) as *mut i32,
-                stream,
-            ),
-            "QSA selection",
-        )?;
         check(
             ffi::neuron_qsa_decode_attn(
                 address(&sc.q) as *const f32,
