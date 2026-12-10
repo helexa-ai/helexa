@@ -9,6 +9,7 @@
 //! When we absorb more upstream kernels (MoE GEMM, top-k, Mamba SSM,
 //! etc.) they land here in their own `.cu` + `.rs` pairs.
 
+pub mod arch_defaults;
 #[cfg(feature = "cuda")]
 pub mod ffi;
 #[cfg(feature = "cuda")]

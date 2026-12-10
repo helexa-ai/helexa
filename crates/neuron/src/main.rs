@@ -66,35 +66,40 @@ struct Args {
     config: String,
 }
 
-/// Prompt-kernel paths Strata's own start-up turns on for Linux CUDA
-/// (`gdn_default_env_cuda` in its `core/arch_defaults.cpp`). The vendored
-/// kernels read them from the environment, so neuron sets the same
-/// defaults; a value already set wins, `0` included.
-/// - `STRATA_GDN_TC=1`: the GatedDeltaNet prompt recurrence in chunks, its
-///   scan on the tensor cores (within 1e-4 of the per-token kernel).
-/// - `STRATA_GDN_CONVL2=2`: the GDN conv, SiLU and q/k L2 norm in one pass.
-const STRATA_DEFAULTS: &[(&str, &str)] = &[("STRATA_GDN_TC", "1"), ("STRATA_GDN_CONVL2", "2")];
-
 fn main() -> Result<()> {
-    for (key, value) in STRATA_DEFAULTS {
+    // The vendored Strata kernels read their variant switches from the
+    // environment, so Strata's start-up defaults for these cards go in
+    // before any thread exists (see `cuda::arch_defaults`). A value the
+    // operator set wins, `0` included.
+    let archs = neuron::cuda::arch_defaults::visible_archs();
+    let mut applied = Vec::new();
+    for (key, value) in neuron::cuda::arch_defaults::startup_env(&archs) {
         if std::env::var_os(key).is_none() {
             // SAFETY: no other thread exists yet; the runtime starts below.
             unsafe { std::env::set_var(key, value) };
+            applied.push(format!("{key}={value}"));
         }
     }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(run())
+        .block_on(run(archs, applied))
 }
 
-async fn run() -> Result<()> {
+async fn run(archs: Vec<(i32, i32)>, kernel_defaults: Vec<String>) -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+    if !kernel_defaults.is_empty() {
+        tracing::info!(
+            cards = ?archs,
+            set = %kernel_defaults.join(" "),
+            "Strata kernel defaults for these cards (a variable already set is kept)"
+        );
+    }
 
     let args = Args::parse();
 
