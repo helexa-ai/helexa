@@ -33,8 +33,8 @@ use candle_nn::var_builder::ShardedSafeTensors;
 
 use neuron::harness::arch::qwen3_5::proj::LinearSource;
 use neuron::harness::arch::qwen4_exp::config::Config;
-use neuron::harness::arch::qwen4_exp::engine::gdn;
 use neuron::harness::arch::qwen4_exp::engine::weights::Gguf;
+use neuron::harness::arch::qwen4_exp::engine::{branch, gdn};
 use neuron::harness::arch::qwen4_exp::gguf_dense::{GgufDenseSource, Heads};
 use neuron::harness::arch::qwen4_exp::hyper::HyperConnection;
 use neuron::harness::arch::qwen4_exp::linear_attn;
@@ -166,6 +166,8 @@ fn main() -> Result<()> {
     let weights = gdn::GdnWeights::load(&gguf, layer, &shapes)?;
     let mut state = gdn::GdnState::zeroed(&cuda, &shapes)?;
     let mut scratch = gdn::GdnScratch::new(&cuda, &shapes)?;
+    // The step's own branch, so the parity check covers the forked order.
+    let branch = branch::Branch::new(&cuda)?;
     let mut out = cuda.alloc_zeros::<f32>(shapes.hc * shapes.n_embd)?;
     let stream = cuda.cuda_stream().cu_stream() as *mut std::ffi::c_void;
 
@@ -194,7 +196,16 @@ fn main() -> Result<()> {
 
         let h32 = h.to_dtype(DType::F32)?.contiguous()?;
         half_into(&h32, &mut out, &shapes, stream, |r| {
-            gdn::forward(&weights, &mut state, &mut scratch, &shapes, None, r, stream)
+            gdn::forward(
+                &weights,
+                &mut state,
+                &mut scratch,
+                &shapes,
+                None,
+                r,
+                branch.as_ref(),
+                stream,
+            )
         })?;
         cuda.cuda_stream().synchronize()?;
 
@@ -327,7 +338,16 @@ fn run_gdn_prefill(
     let mut out = cuda.alloc_zeros::<f32>(wide)?;
     let stream = cuda.cuda_stream().cu_stream() as *mut std::ffi::c_void;
     half_into(&next32, &mut out, &shapes, stream, |r| {
-        gdn::forward(&weights, &mut state, &mut scratch, &shapes, None, r, stream)
+        gdn::forward(
+            &weights,
+            &mut state,
+            &mut scratch,
+            &shapes,
+            None,
+            r,
+            None,
+            stream,
+        )
     })?;
     let got_next = cuda.clone_dtoh(&out)?;
     let next_in: Vec<f32> = next32.flatten_all()?.to_vec1()?;
@@ -428,7 +448,7 @@ fn run_moe(
     let mut out = cuda.alloc_zeros::<f32>(shapes.hc * shapes.n_embd)?;
     let stream = cuda.cuda_stream().cu_stream() as *mut std::ffi::c_void;
     // The shared expert on its own stream, as the decoder runs it.
-    let branch = moe::Branch::new(&cuda)?;
+    let branch = branch::Branch::new(&cuda)?;
 
     let fault = std::env::var_os("PROBE_FAULT_SKIP_SHARED").is_some();
     let mut worst = 0f64;
@@ -949,6 +969,7 @@ fn run_qsa_prefill(
             pos + 36 * 4,
             None,
             r,
+            None,
             stream,
         )
     })?;
@@ -1005,6 +1026,8 @@ fn run_attn(
     let mut positions = cuda.alloc_zeros::<i32>(40)?;
     let mut out = cuda.alloc_zeros::<f32>(shapes.hc * shapes.n_embd)?;
     let stream = cuda.cuda_stream().cu_stream() as *mut std::ffi::c_void;
+    // The step's own branch, so the parity check covers the forked order.
+    let branch = branch::Branch::new(&cuda)?;
 
     let mut worst = 0f64;
     for step in 0..steps {
@@ -1044,6 +1067,7 @@ fn run_attn(
                 pos + 36 * 4,
                 None,
                 r,
+                branch.as_ref(),
                 stream,
             )
         })?;

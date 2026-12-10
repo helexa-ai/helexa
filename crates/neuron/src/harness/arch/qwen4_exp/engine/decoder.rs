@@ -16,6 +16,7 @@ use candle_core::cuda_backend::cudarc::driver::{CudaGraph, CudaSlice, DevicePtr,
 use candle_core::{CudaDevice, Storage, Tensor};
 
 use super::attn::{self, AttnCache, AttnScratch, AttnShapes, AttnWeights};
+use super::branch::Branch;
 use super::gdn::{self, GdnScratch, GdnShapes, GdnState, GdnWeights, PendingWrite, check};
 use super::moe::{self, MoeScratch, MoeShapes, MoeWeights};
 use super::ple::PleNative;
@@ -157,9 +158,9 @@ pub struct NativeDecoder {
     gdn_sc: GdnScratch,
     attn_sc: AttnScratch,
     moe_sc: MoeScratch,
-    /// The shared expert's stream beside the routed experts' (`None`
-    /// with `NEURON_MOE_BRANCH=0`).
-    moe_branch: Option<moe::Branch>,
+    /// The second stream the halves fork their independent work onto
+    /// (`None` with `NEURON_BRANCH=0`).
+    branch: Option<Branch>,
     embed: DeviceTensor,
     embed_row: CudaSlice<f32>,
     mixer_norm: DeviceTensor,
@@ -384,7 +385,7 @@ impl NativeDecoder {
             gdn_sc: GdnScratch::new(&device, &s)?,
             attn_sc: AttnScratch::new(&device, &s, &a)?,
             moe_sc: MoeScratch::new(&device, &s, &m)?,
-            moe_branch: moe::Branch::new(&device)?,
+            branch: Branch::new(&device)?,
             embed,
             embed_row: device.alloc_zeros::<f32>(s.n_embd)?,
             mixer_norm: gguf.upload_f32("output_hc_norm.weight")?,
@@ -489,9 +490,16 @@ impl NativeDecoder {
         let qsa_step = positions + (QSA_STEP_AT * 4) as u64;
         let layer = &mut self.layers[i];
         let mixed = match &mut layer.mixer {
-            Mixer::Linear(w, state) => {
-                gdn::forward(w, state, &mut self.gdn_sc, &self.s, pending, r, stream)?
-            }
+            Mixer::Linear(w, state) => gdn::forward(
+                w,
+                state,
+                &mut self.gdn_sc,
+                &self.s,
+                pending,
+                r,
+                self.branch.as_ref(),
+                stream,
+            )?,
             Mixer::Full(w, cache) => attn::forward(
                 w,
                 cache,
@@ -502,6 +510,7 @@ impl NativeDecoder {
                 qsa_step,
                 pending,
                 r,
+                self.branch.as_ref(),
                 stream,
             )?,
         };
@@ -515,7 +524,7 @@ impl NativeDecoder {
             Some(mixed),
             r,
             stream,
-            self.moe_branch.as_ref(),
+            self.branch.as_ref(),
         )
     }
 

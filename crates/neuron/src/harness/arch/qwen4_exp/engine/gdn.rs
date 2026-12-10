@@ -25,6 +25,7 @@ use anyhow::{Result, bail, ensure};
 use candle_core::CudaDevice;
 use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr};
 
+use super::branch::Branch;
 use super::weights::{DeviceTensor, GGML_Q8_0, Gguf};
 use crate::cuda::strata as ffi;
 
@@ -426,6 +427,7 @@ pub fn forward(
     s: &GdnShapes,
     pending: Option<PendingWrite>,
     residual: u64,
+    branch: Option<&Branch>,
     stream: *mut c_void,
 ) -> Result<PendingWrite> {
     let qk = s.qk() as u64 * 4;
@@ -449,6 +451,30 @@ pub fn forward(
             address(&sc.q8_cnt),
             stream,
         )?;
+        // The gate projection and alpha/beta read only the block input:
+        // with a branch they run beside the qkv projection and the conv,
+        // which is how upstream's decode orders them, and meet them at
+        // the step.
+        let side = match branch {
+            Some(b) => b.fork(stream)?,
+            None => stream,
+        };
+        check(
+            ffi::neuron_gdn_ab(
+                address(&sc.mixed) as *const f32,
+                w.alpha.address() as *const u16,
+                w.beta.address() as *const u16,
+                w.dt.address() as *const f32,
+                w.ssm_a.address() as *const f32,
+                address(&sc.gate) as *mut f32,
+                address(&sc.beta) as *mut f32,
+                s.n_embd as i32,
+                s.v_heads as i32,
+                side,
+            ),
+            "gdn alpha/beta",
+        )?;
+        mmvq(&w.gate, address(&sc.x_q8), address(&sc.z), side);
         mmvq(&w.qkv, address(&sc.x_q8), address(&sc.qkv), stream);
         check(
             ffi::neuron_gdn_conv_l2(
@@ -463,22 +489,9 @@ pub fn forward(
             ),
             "gdn conv + l2",
         )?;
-        check(
-            ffi::neuron_gdn_ab(
-                address(&sc.mixed) as *const f32,
-                w.alpha.address() as *const u16,
-                w.beta.address() as *const u16,
-                w.dt.address() as *const f32,
-                w.ssm_a.address() as *const f32,
-                address(&sc.gate) as *mut f32,
-                address(&sc.beta) as *mut f32,
-                s.n_embd as i32,
-                s.v_heads as i32,
-                stream,
-            ),
-            "gdn alpha/beta",
-        )?;
-        mmvq(&w.gate, address(&sc.x_q8), address(&sc.z), stream);
+        if let Some(b) = branch {
+            b.join(stream)?;
+        }
         let h = address(&sc.h);
         check(
             ffi::neuron_gdn_step_norm(
