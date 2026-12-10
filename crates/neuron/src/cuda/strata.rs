@@ -400,6 +400,9 @@ kernels! {
         q8_mixed: *mut c_void,
         q8_cnt: *mut u32,
         q8_written: *mut i32,
+        bo_prev: *const f32,
+        inj_prev: *const f32,
+        r_out: *mut f32,
         stream: *mut c_void,
     ) -> i32;
     /// `n_blocks` Q8_0 blocks to BF16.

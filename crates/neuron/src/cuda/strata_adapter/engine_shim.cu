@@ -456,11 +456,16 @@ size_t neuron_gr_workspace_bytes(int64_t n_embd, int64_t hc, int64_t hc_lr) {
 // the read may also write `mixed` as q8_1 blocks (upstream's
 // STRATA_QFUSE), quantized as upstream's fast-math quantizer does: a code
 // at a near-tie can be one off neuron_strata_quantize_q8_1's IEEE one.
-// `*q8_written` says whether it did.
+// `*q8_written` says whether it did. With `bo_prev` (and `inj_prev` and
+// `r_out`) the read first applies the previous half's write, as
+// `neuron_gr_write(residual, bo_prev, inj_prev) -> r_out` would (upstream's
+// `apply`): it reads `residual` plus the gated output and leaves that sum in
+// `r_out`.
 int neuron_gr_read_q8(const float* residual, const float* w_norm, const void* q8_down, const void* q8_up,
                       const uint16_t* w_inject, const void* q8_inject, float eps, int64_t n_embd, int64_t hc,
                       int64_t hc_lr, void* workspace, float* mixed, float* inject, void* q8_mixed,
-                      unsigned* q8_cnt, int* q8_written, void* stream) {
+                      unsigned* q8_cnt, int* q8_written, const float* bo_prev, const float* inj_prev, float* r_out,
+                      void* stream) {
     return guarded([&] {
         if (!k::fused_gr_supported(n_embd, hc, hc_lr)) throw std::invalid_argument("gr_read_q8: unsupported shape");
         const auto up = [](size_t b) { return (b + 255) / 256 * 256; };
@@ -479,6 +484,10 @@ int neuron_gr_read_q8(const float* residual, const float* w_norm, const void* q8
         a.mixed = mixed;
         a.q8_mixed = static_cast<uint8_t*>(q8_mixed);
         a.q8_cnt = q8_cnt;
+        a.apply = bo_prev != nullptr;
+        a.bo_prev = bo_prev;
+        a.inj_prev = inj_prev;
+        a.R_out = r_out;
         float* xn = reinterpret_cast<float*>(ws + up(hc_lr * 4) + up(hc * 4));
         const bool wrote = k::fused_gr_read_multi(&a, 1, xn, stream);
         if (q8_written) *q8_written = wrote && q8_mixed != nullptr ? 1 : 0;

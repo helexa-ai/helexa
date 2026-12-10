@@ -21,7 +21,13 @@
 //! tie. Sums always agree. Where the blocks agree, a projection launched
 //! straight after each read must too. The
 //! cases run back to back on one counter buffer, so a counter the kernels
-//! failed to reset shows up as a later case's mismatch. Exits non-zero on
+//! failed to reset shows up as a later case's mismatch.
+//!
+//! Each case also makes a previous half's write folded into the read (its
+//! `bo_prev` / `inj_prev`, in place). The residual it leaves must be
+//! within a few ulp of `neuron_gr_write`'s (the fold's gate uses
+//! `__expf`, the write's `expf`), and the read must be bit for bit a plain
+//! read of that residual: `mixed`, the inject logits and the q8_1 blocks. Exits non-zero on
 //! the first difference.
 
 use std::ffi::c_void;
@@ -102,7 +108,7 @@ fn main() -> Result<()> {
         let ws_b = filled(&stream, ws_bytes, 0u8)?;
         let cnt = filled(&stream, n_embd / 32, 0u32)?;
         let q8_bytes = n_embd / 32 * Q8_1_BYTES;
-        let (mut fused, mut ties) = (0usize, 0usize);
+        let (mut fused, mut ties, mut folded_ulps) = (0usize, 0usize, 0usize);
         for case in 0..cases {
             let down = stream.clone_htod(&q8_0(&mut next, hc_lr, wide, 0.002))?;
             let up = stream.clone_htod(&q8_0(&mut next, wide, hc_lr, 0.02))?;
@@ -133,13 +139,20 @@ fn main() -> Result<()> {
                 filled(&stream, CONSUMER_ROWS, -7.5f32)?,
                 filled(&stream, CONSUMER_ROWS, -7.5f32)?,
             );
-            // SAFETY: every pointer is a live device buffer of the size
-            // its kernel reads or writes for this geometry, all on the one
-            // stream, synchronized before anything is read back.
-            unsafe {
-                let read = |ws: u64, mixed: u64, inj: u64, q8: u64, cnt: u64, wrote: &mut i32| {
+            let read = |r: u64,
+                        apply: Option<(u64, u64)>,
+                        ws: u64,
+                        mixed: u64,
+                        inj: u64,
+                        q8: u64,
+                        cnt: u64,
+                        wrote: &mut i32| {
+                let (bo_prev, inj_prev) = apply.unwrap_or((0, 0));
+                // SAFETY: every caller passes live device buffers of the
+                // sizes the read takes for this geometry, on the one stream.
+                unsafe {
                     ffi::neuron_gr_read_q8(
-                        addr(&stream, &residual) as *const f32,
+                        r as *const f32,
                         addr(&stream, &norm) as *const f32,
                         addr(&stream, &down) as *const c_void,
                         addr(&stream, &up) as *const c_void,
@@ -155,10 +168,20 @@ fn main() -> Result<()> {
                         q8 as *mut c_void,
                         cnt as *mut u32,
                         wrote,
+                        bo_prev as *const f32,
+                        inj_prev as *const f32,
+                        r as *mut f32,
                         raw,
                     )
-                };
+                }
+            };
+            // SAFETY: every pointer is a live device buffer of the size
+            // its kernel reads or writes for this geometry, all on the one
+            // stream, synchronized before anything is read back.
+            unsafe {
                 let s = read(
+                    addr(&stream, &residual),
+                    None,
                     addr(&stream, &ws_a),
                     addr(&stream, &mixed_a),
                     addr(&stream, &inj_a),
@@ -187,6 +210,8 @@ fn main() -> Result<()> {
                     raw,
                 );
                 let s = read(
+                    addr(&stream, &residual),
+                    None,
                     addr(&stream, &ws_b),
                     addr(&stream, &mixed_b),
                     addr(&stream, &inj_b),
@@ -225,6 +250,90 @@ fn main() -> Result<()> {
             }
             if bits(&inj_a)? != bits(&inj_b)? {
                 bail!("{name} case {case}: the inject logits differ");
+            }
+            // The previous half's write, folded into the read (r_d), against
+            // the write on its own (r_c) and a plain read of what the fold
+            // leaves (r_e).
+            let bo_host = values(&mut next, n_embd, 4.0);
+            let bo = stream.clone_htod(&bo_host)?;
+            let inj_prev = stream.clone_htod(&values(&mut next, hc, 8.0))?;
+            let host_r = stream.clone_dtoh(&residual)?;
+            let (r_c, r_d) = (stream.clone_htod(&host_r)?, stream.clone_htod(&host_r)?);
+            let (mixed_d, mixed_e) = (
+                filled(&stream, n_embd, -7.5f32)?,
+                filled(&stream, n_embd, -7.5f32)?,
+            );
+            let (inj_d, inj_e) = (filled(&stream, hc, -7.5f32)?, filled(&stream, hc, -7.5f32)?);
+            let (q8_d, q8_e) = (
+                filled(&stream, q8_bytes, 0xa5u8)?,
+                filled(&stream, q8_bytes, 0xa5u8)?,
+            );
+            let (mut wrote_d, mut wrote_e) = (-1i32, -1i32);
+            // SAFETY: as above.
+            let s = unsafe {
+                ffi::neuron_gr_write(
+                    addr(&stream, &r_c) as *const f32,
+                    addr(&stream, &bo) as *const f32,
+                    addr(&stream, &inj_prev) as *const f32,
+                    n_embd as i64,
+                    hc as i64,
+                    hc_lr as i64,
+                    addr(&stream, &r_c) as *mut f32,
+                    raw,
+                )
+            };
+            if s != 0 {
+                bail!("the write failed with status {s}");
+            }
+            let s = read(
+                addr(&stream, &r_d),
+                Some((addr(&stream, &bo), addr(&stream, &inj_prev))),
+                addr(&stream, &ws_a),
+                addr(&stream, &mixed_d),
+                addr(&stream, &inj_d),
+                addr(&stream, &q8_d),
+                addr(&stream, &cnt),
+                &mut wrote_d,
+            );
+            if s != 0 {
+                bail!("the folded read failed with status {s}");
+            }
+            let r_e = stream.clone_htod(&stream.clone_dtoh(&r_d)?)?;
+            let s = read(
+                addr(&stream, &r_e),
+                None,
+                addr(&stream, &ws_a),
+                addr(&stream, &mixed_e),
+                addr(&stream, &inj_e),
+                addr(&stream, &q8_e),
+                addr(&stream, &cnt),
+                &mut wrote_e,
+            );
+            if s != 0 {
+                bail!("the read failed with status {s}");
+            }
+            stream.synchronize()?;
+            // The fold's gate is 2 sigmoid(inj / hc) with __expf, the
+            // write's with expf: a few ulp of the gated term apart.
+            let (rc, rd) = (stream.clone_dtoh(&r_c)?, stream.clone_dtoh(&r_d)?);
+            for (i, (&c, &d)) in rc.iter().zip(&rd).enumerate() {
+                let bound = 8.0 * f32::EPSILON * (2.0 * bo_host[i % n_embd].abs() + c.abs());
+                if (c - d).abs() > bound {
+                    bail!(
+                        "{name} case {case}: the folded write leaves residual {i} at {d}, the write {c}"
+                    );
+                }
+                folded_ulps += (c != d) as usize;
+            }
+            if bits(&r_d)? != bits(&r_e)?
+                || bits(&mixed_d)? != bits(&mixed_e)?
+                || bits(&inj_d)? != bits(&inj_e)?
+                || wrote_d != wrote_e
+                || stream.clone_dtoh(&q8_d)? != stream.clone_dtoh(&q8_e)?
+            {
+                bail!(
+                    "{name} case {case}: the folded read is not the read of the residual it leaves"
+                );
             }
             if wrote_b == 1 {
                 let (a, b) = (stream.clone_dtoh(&q8_a)?, stream.clone_dtoh(&q8_b)?);
@@ -274,7 +383,7 @@ fn main() -> Result<()> {
             bail!("{name}: the read never wrote the q8_1 blocks itself");
         }
         println!(
-            "{name}: {cases} cases ({fused} fused): mixed and inject bitwise equal, the q8_1 blocks too but for {ties} codes one off at a rounding tie"
+            "{name}: {cases} cases ({fused} fused): mixed and inject bitwise equal, the q8_1 blocks too but for {ties} codes one off at a rounding tie; the folded write within ulps of the write ({folded_ulps} values apart), its read bitwise a read of it"
         );
     }
     Ok(())

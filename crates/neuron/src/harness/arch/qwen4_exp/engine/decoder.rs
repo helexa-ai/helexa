@@ -16,7 +16,7 @@ use candle_core::cuda_backend::cudarc::driver::{CudaGraph, CudaSlice, DevicePtr,
 use candle_core::{CudaDevice, Storage, Tensor};
 
 use super::attn::{self, AttnCache, AttnScratch, AttnShapes, AttnWeights};
-use super::gdn::{self, GdnScratch, GdnShapes, GdnState, GdnWeights, check};
+use super::gdn::{self, GdnScratch, GdnShapes, GdnState, GdnWeights, PendingWrite, check};
 use super::moe::{self, MoeScratch, MoeShapes, MoeWeights};
 use super::ple::PleNative;
 use super::prefill_gdn::PrefillGdn;
@@ -170,9 +170,9 @@ pub struct NativeDecoder {
     unused_inject: CudaSlice<f32>,
     head: Head,
     logits: CudaSlice<f32>,
-    /// The residual and its other half: every half-layer reads one and
-    /// writes the other, so each layer starts and ends in `residual[0]`.
-    residual: [CudaSlice<f32>; 2],
+    /// The residual, updated in place: each half-layer's write is made
+    /// by the next half's read (see `gdn::PendingWrite`).
+    residual: CudaSlice<f32>,
     step: CudaSlice<i32>,
     host_step: HostStep,
     /// A greedy pick's penalty program and its token, read and written
@@ -395,10 +395,7 @@ impl NativeDecoder {
             unused_inject: device.alloc_zeros::<f32>(s.hc)?,
             head,
             logits: device.alloc_zeros::<f32>(cfg.vocab_size)?,
-            residual: [
-                device.alloc_zeros::<f32>(wide)?,
-                device.alloc_zeros::<f32>(wide)?,
-            ],
+            residual: device.alloc_zeros::<f32>(wide)?,
             step: device.alloc_zeros::<i32>(STEP_SLOTS)?,
             host_step: HostStep(host),
             pick_ops: Pinned::new(64 * std::mem::size_of::<PenaltyOp>())?,
@@ -483,15 +480,17 @@ impl NativeDecoder {
         }
     }
 
-    fn run_layer(&mut self, i: usize) -> Result<()> {
+    /// Layer `i`, making `pending` (the previous layer's last write) as
+    /// it reads; returns its own last write.
+    fn run_layer(&mut self, i: usize, pending: Option<PendingWrite>) -> Result<PendingWrite> {
         let stream = self.stream();
-        let (r0, r1) = (address(&self.residual[0]), address(&self.residual[1]));
+        let r = address(&self.residual);
         let positions = address(&self.step);
         let qsa_step = positions + (QSA_STEP_AT * 4) as u64;
         let layer = &mut self.layers[i];
-        match &mut layer.mixer {
+        let mixed = match &mut layer.mixer {
             Mixer::Linear(w, state) => {
-                gdn::forward(w, state, &mut self.gdn_sc, &self.s, r0, r1, stream)?
+                gdn::forward(w, state, &mut self.gdn_sc, &self.s, pending, r, stream)?
             }
             Mixer::Full(w, cache) => attn::forward(
                 w,
@@ -501,11 +500,11 @@ impl NativeDecoder {
                 &self.a,
                 positions,
                 qsa_step,
-                r0,
-                r1,
+                pending,
+                r,
                 stream,
             )?,
-        }
+        };
         moe::forward(
             &layer.moe,
             &self.experts,
@@ -513,11 +512,28 @@ impl NativeDecoder {
             &mut self.moe_sc,
             &self.s,
             &self.m,
-            r1,
-            r0,
+            Some(mixed),
+            r,
             stream,
             self.moe_branch.as_ref(),
         )
+    }
+
+    /// Layers `range`, the last one's write made into the residual.
+    fn run_layers(&mut self, range: std::ops::Range<usize>) -> Result<()> {
+        let mut pending = None;
+        for i in range {
+            pending = Some(
+                self.run_layer(i, pending)
+                    .with_context(|| format!("layer {i}"))?,
+            );
+        }
+        if let Some(p) = pending {
+            // SAFETY: the residual and the pending half's buffers are
+            // live, sized for this model; the launch is on the stream.
+            unsafe { p.write(&self.s, address(&self.residual), self.stream())? };
+        }
+        Ok(())
     }
 
     /// The step, eagerly: [`Self::set_step`] and [`Self::ple_input`]
@@ -525,7 +541,7 @@ impl NativeDecoder {
     pub fn segment(&mut self) -> Result<()> {
         self.segment_head()?;
         self.ple
-            .forward(address(&self.residual[0]), self.stream())
+            .forward(address(&self.residual), self.stream())
             .with_context(|| format!("PLE (layer {})", self.ple_layer))?;
         self.segment_tail()
     }
@@ -573,7 +589,7 @@ impl NativeDecoder {
             check(
                 ffi::neuron_repeat_row(
                     address(&self.embed_row) as *const f32,
-                    address(&self.residual[0]) as *mut f32,
+                    address(&self.residual) as *mut f32,
                     n_embd as i32,
                     hc as i32,
                     stream,
@@ -581,10 +597,7 @@ impl NativeDecoder {
                 "embedding into the streams",
             )?;
         }
-        for i in 0..self.ple_layer {
-            self.run_layer(i).with_context(|| format!("layer {i}"))?;
-        }
-        Ok(())
+        self.run_layers(0..self.ple_layer)
     }
 
     /// The step, from its graph: captured on first use after a warm
@@ -614,10 +627,8 @@ impl NativeDecoder {
     /// The layers from the PLE layer on, the final mixer and the LM head,
     /// into the logits buffer.
     fn segment_tail(&mut self) -> Result<()> {
-        for i in self.ple_layer..self.layers.len() {
-            self.run_layer(i).with_context(|| format!("layer {i}"))?;
-        }
-        self.head(address(&self.residual[0]))
+        self.run_layers(self.ple_layer..self.layers.len())?;
+        self.head(address(&self.residual))
     }
 
     /// The final mixer and the LM head over one residual row

@@ -121,8 +121,49 @@ pub(crate) fn hc_projections(
     }
 }
 
+/// A half's hyper-connection write, not yet made: its output `block_out`
+/// (`n_embd` f32) and inject logits (`hc` f32), to be added back into the
+/// residual. The next half's read makes it as it reads (Strata's
+/// `apply`), so the residual is read once for both; [`PendingWrite::write`]
+/// makes it where no read follows.
+#[derive(Clone, Copy, Debug)]
+pub struct PendingWrite {
+    pub block_out: u64,
+    pub inject: u64,
+}
+
+impl PendingWrite {
+    /// `residual += gated(block_out)`, in place.
+    ///
+    /// # Safety
+    /// `residual` is `hc * n_embd` f32 and the pending buffers still hold
+    /// the half's output, all live device buffers; `stream` is the
+    /// device's.
+    pub unsafe fn write(&self, s: &GdnShapes, residual: u64, stream: *mut c_void) -> Result<()> {
+        // SAFETY: as the caller guarantees; the write supports the exact
+        // alias of its input and output.
+        check(
+            unsafe {
+                ffi::neuron_gr_write(
+                    residual as *const f32,
+                    self.block_out as *const f32,
+                    self.inject as *const f32,
+                    s.n_embd as i64,
+                    s.hc as i64,
+                    s.hc_lr as i64,
+                    residual as *mut f32,
+                    stream,
+                )
+            },
+            "gr_write",
+        )
+    }
+}
+
 /// The hyper-connection read of one residual row, on the kernel the
-/// projections' form takes, then `mixed` as q8_1 blocks into `x_q8`. The
+/// projections' form takes, after making `pending` (the previous half's
+/// write) in place: the Q8 read folds it in, the BF16 one writes it
+/// first. Then `mixed` as q8_1 blocks into `x_q8`. The
 /// Q8 read writes them itself where its kernels can, as Strata's decode
 /// does; the separate quantization runs otherwise. The read's quantizer
 /// divides as Strata's fast-math one does (`div.full.f32`), so at a value
@@ -138,6 +179,7 @@ pub(crate) fn hc_projections(
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn hc_read(
     residual: u64,
+    pending: Option<PendingWrite>,
     norm: &DeviceTensor,
     down: &DeviceTensor,
     up: &DeviceTensor,
@@ -157,6 +199,7 @@ pub(crate) unsafe fn hc_read(
     // shapes, in the form each kernel reads.
     unsafe {
         if down.ggml_type == GGML_Q8_0 && up.ggml_type == GGML_Q8_0 {
+            let (bo_prev, inj_prev) = pending.map_or((0, 0), |p| (p.block_out, p.inject));
             check(
                 ffi::neuron_gr_read_q8(
                     residual as *const f32,
@@ -175,11 +218,17 @@ pub(crate) unsafe fn hc_read(
                     x_q8 as *mut c_void,
                     q8_cnt as *mut u32,
                     &mut written,
+                    bo_prev as *const f32,
+                    inj_prev as *const f32,
+                    residual as *mut f32,
                     stream,
                 ),
                 "gr_read",
             )?;
         } else {
+            if let Some(p) = pending {
+                p.write(s, residual, stream)?;
+            }
             check(
                 ffi::neuron_gr_read(
                     residual as *const f32,
@@ -365,21 +414,20 @@ fn quantize(x: u64, n: usize, q8: u64, stream: *mut c_void) {
     }
 }
 
-/// The mixer half of one linear-attention layer, for one token:
-/// `residual_out = residual + gated(gdn(gr_read(residual)))`.
-///
-/// `residual` and `residual_out` are `hc * n_embd` f32 device buffers and
-/// may not alias. Nothing allocates or waits, so this can be captured.
+/// The mixer half of one linear-attention layer, for one token: makes
+/// `pending` in `residual` (`hc * n_embd` f32), reads it, and returns its
+/// own write, `residual += gated(gdn(gr_read(residual)))`, for the next
+/// half's read to make. Nothing allocates or waits, so this can be
+/// captured.
 pub fn forward(
     w: &GdnWeights,
     state: &mut GdnState,
     sc: &mut GdnScratch,
     s: &GdnShapes,
+    pending: Option<PendingWrite>,
     residual: u64,
-    residual_out: u64,
     stream: *mut c_void,
-) -> Result<()> {
-    let (n_embd, hc, hc_lr) = (s.n_embd as i64, s.hc as i64, s.hc_lr as i64);
+) -> Result<PendingWrite> {
     let qk = s.qk() as u64 * 4;
     // SAFETY (all calls below): every pointer is a live device buffer of
     // the size its kernel reads or writes, as allocated in `GdnScratch`,
@@ -387,6 +435,7 @@ pub fn forward(
     unsafe {
         hc_read(
             residual,
+            pending,
             &w.hc_norm,
             &w.hc_down,
             &w.hc_up,
@@ -451,21 +500,11 @@ pub fn forward(
         )?;
         quantize(address(&sc.y), s.value(), address(&sc.y_q8), stream);
         mmvq(&w.out, address(&sc.y_q8), address(&sc.out), stream);
-        check(
-            ffi::neuron_gr_write(
-                residual as *const f32,
-                address(&sc.out) as *const f32,
-                address(&sc.inject) as *const f32,
-                n_embd,
-                hc,
-                hc_lr,
-                residual_out as *mut f32,
-                stream,
-            ),
-            "gr_write",
-        )?;
     }
-    Ok(())
+    Ok(PendingWrite {
+        block_out: address(&sc.out),
+        inject: address(&sc.inject),
+    })
 }
 
 /// The shapes of a qwen4_exp config.

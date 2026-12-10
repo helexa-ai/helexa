@@ -15,7 +15,7 @@ use anyhow::{Result, ensure};
 use candle_core::CudaDevice;
 use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr, sys};
 
-use super::gdn::{self, GdnShapes, check};
+use super::gdn::{self, GdnShapes, PendingWrite, check};
 use super::weights::{DeviceTensor, Gguf};
 use crate::cuda::strata as ffi;
 use crate::harness::arch::qwen4_exp::native_experts::{GgufExpertSource, Route};
@@ -189,8 +189,9 @@ fn quantize(x: u64, n: usize, q8: u64, stream: *mut c_void) {
     }
 }
 
-/// The MoE half of layer `layer`, for one token:
-/// `residual_out = residual + gated(moe(gr_read(residual)))`.
+/// The MoE half of layer `layer`, for one token: makes `pending` in
+/// `residual`, reads it, and returns its own write,
+/// `residual += gated(moe(gr_read(residual)))`, as `gdn::forward` does.
 /// A second stream for the shared expert, which reads only the block
 /// input: forked from the step's stream once that is read, joined back
 /// before the combination. The shared expert's six launches then
@@ -309,12 +310,12 @@ pub fn forward(
     sc: &mut MoeScratch,
     s: &GdnShapes,
     m: &MoeShapes,
+    pending: Option<PendingWrite>,
     residual: u64,
-    residual_out: u64,
     stream: *mut c_void,
     branch: Option<&Branch>,
-) -> Result<()> {
-    let (n_embd, hc, hc_lr) = (s.n_embd as i64, s.hc as i64, s.hc_lr as i64);
+) -> Result<PendingWrite> {
+    let n_embd = s.n_embd as i64;
     // SAFETY (all calls below): every pointer is a live device buffer of
     // the size its kernel reads or writes, as allocated in `MoeScratch`
     // and `MoeWeights`, and every launch is on `stream` or, for the
@@ -323,6 +324,7 @@ pub fn forward(
     unsafe {
         gdn::hc_read(
             residual,
+            pending,
             &w.hc_norm,
             &w.hc_down,
             &w.hc_up,
@@ -414,21 +416,11 @@ pub fn forward(
             ),
             "moe combine",
         )?;
-        check(
-            ffi::neuron_gr_write(
-                residual as *const f32,
-                address(&sc.out) as *const f32,
-                address(&sc.inject) as *const f32,
-                n_embd,
-                hc,
-                hc_lr,
-                residual_out as *mut f32,
-                stream,
-            ),
-            "ffn gr_write",
-        )?;
     }
-    Ok(())
+    Ok(PendingWrite {
+        block_out: address(&sc.out),
+        inject: address(&sc.inject),
+    })
 }
 
 /// The MoE shapes of a qwen4_exp config.
