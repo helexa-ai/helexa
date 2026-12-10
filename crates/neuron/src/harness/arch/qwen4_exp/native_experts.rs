@@ -1706,8 +1706,11 @@ impl GgufExpertSource {
             if self.peer_holds(layer_index, e) {
                 continue;
             }
-            if tier.contains(layer_index as u32, e as u32) || admitted >= routing.admit_per_layer {
-                // A hit refreshes it; a miss over the budget still counts.
+            if tier.hit(layer_index as u32, e as u32) {
+                continue;
+            }
+            if admitted >= routing.admit_per_layer {
+                // A miss over the budget still counts.
                 tier.touch(layer_index as u32, e as u32);
                 continue;
             }

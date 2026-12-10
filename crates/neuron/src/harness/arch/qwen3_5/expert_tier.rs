@@ -10,7 +10,8 @@
 //! between layers and quantisation types, and a slot count sized for the
 //! largest wastes VRAM on the rest.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -45,19 +46,54 @@ pub fn configured_budget_mb() -> Option<u64> {
 /// `(block, expert)`. Blocks are numbered as they register.
 type Key = (u32, u32);
 
-struct Entry<T> {
-    value: Arc<T>,
-    bytes: u64,
-    stamp: u64,
+/// Hashes a [`Key`] with one multiply. The default SipHash costs more
+/// than the rest of a lookup, and decode looks up every routed expert of
+/// every layer on every token.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        // Folded, so both halves of the key reach the low bits a table
+        // indexes by and the high bits it tags with.
+        let h = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^ (h >> 29)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(b);
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.0 = (self.0 << 32) | u64::from(n);
+    }
 }
 
-/// Least-recently-used map with a byte budget.
+/// No slot: the end of the recency list.
+const NIL: usize = usize::MAX;
+
+struct Slot<T> {
+    key: Key,
+    value: Arc<T>,
+    bytes: u64,
+    /// Neighbours in recency order.
+    newer: usize,
+    older: usize,
+}
+
+/// Least-recently-used map with a byte budget. Entries live in a slab
+/// threaded by a doubly linked recency list, so a use, an insertion and
+/// an eviction each cost one lookup and a few index writes.
 struct ByteLru<T> {
     capacity: u64,
     used: u64,
-    clock: u64,
-    entries: HashMap<Key, Entry<T>>,
-    by_age: BTreeMap<u64, Key>,
+    index: HashMap<Key, usize, BuildHasherDefault<KeyHasher>>,
+    slots: Vec<Option<Slot<T>>>,
+    free: Vec<usize>,
+    newest: usize,
+    oldest: usize,
 }
 
 impl<T> ByteLru<T> {
@@ -65,54 +101,124 @@ impl<T> ByteLru<T> {
         Self {
             capacity,
             used: 0,
-            clock: 0,
-            entries: HashMap::new(),
-            by_age: BTreeMap::new(),
+            index: HashMap::default(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            newest: NIL,
+            oldest: NIL,
         }
     }
 
-    fn tick(&mut self) -> u64 {
-        self.clock += 1;
-        self.clock
+    fn slot(&self, i: usize) -> &Slot<T> {
+        self.slots[i].as_ref().expect("a listed slot is occupied")
+    }
+
+    fn slot_mut(&mut self, i: usize) -> &mut Slot<T> {
+        self.slots[i].as_mut().expect("a listed slot is occupied")
+    }
+
+    /// Takes slot `i` out of the recency list.
+    fn unlink(&mut self, i: usize) {
+        let (newer, older) = {
+            let s = self.slot(i);
+            (s.newer, s.older)
+        };
+        match newer {
+            NIL => self.newest = older,
+            n => self.slot_mut(n).older = older,
+        }
+        match older {
+            NIL => self.oldest = newer,
+            o => self.slot_mut(o).newer = newer,
+        }
+    }
+
+    /// Puts slot `i` at the newest end of the recency list.
+    fn link_newest(&mut self, i: usize) {
+        let was = self.newest;
+        {
+            let s = self.slot_mut(i);
+            s.newer = NIL;
+            s.older = was;
+        }
+        match was {
+            NIL => self.oldest = i,
+            w => self.slot_mut(w).newer = i,
+        }
+        self.newest = i;
     }
 
     fn get(&mut self, key: Key) -> Option<Arc<T>> {
-        let stamp = self.tick();
-        let entry = self.entries.get_mut(&key)?;
-        self.by_age.remove(&entry.stamp);
-        entry.stamp = stamp;
-        self.by_age.insert(stamp, key);
-        Some(entry.value.clone())
+        let i = *self.index.get(&key)?;
+        if self.newest != i {
+            self.unlink(i);
+            self.link_newest(i);
+        }
+        Some(self.slot(i).value.clone())
+    }
+
+    /// The value, without refreshing it.
+    fn peek(&self, key: Key) -> Option<&Arc<T>> {
+        self.index.get(&key).map(|&i| &self.slot(i).value)
+    }
+
+    fn contains(&self, key: Key) -> bool {
+        self.index.contains_key(&key)
+    }
+
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (Key, &Arc<T>)> {
+        self.slots.iter().flatten().map(|s| (s.key, &s.value))
+    }
+
+    /// Releases the entry, returning its bytes.
+    fn remove(&mut self, key: Key) -> Option<u64> {
+        let i = self.index.remove(&key)?;
+        self.unlink(i);
+        let slot = self.slots[i].take().expect("an indexed slot is occupied");
+        self.free.push(i);
+        self.used -= slot.bytes;
+        Some(slot.bytes)
     }
 
     /// Bytes that must be released before `bytes` more can be held.
     /// Returns how many entries were evicted.
     fn make_room(&mut self, bytes: u64) -> u64 {
         let mut evicted = 0;
-        while self.used + bytes > self.capacity {
-            let Some((_, key)) = self.by_age.pop_first() else {
-                break;
-            };
-            if let Some(entry) = self.entries.remove(&key) {
-                self.used -= entry.bytes;
-                evicted += 1;
-            }
+        while self.used + bytes > self.capacity && self.oldest != NIL {
+            let key = self.slot(self.oldest).key;
+            self.remove(key);
+            evicted += 1;
         }
         evicted
     }
 
+    /// Holds `value` as the newest entry, replacing any under `key`.
     fn insert(&mut self, key: Key, value: Arc<T>, bytes: u64) {
-        let stamp = self.tick();
-        self.used += bytes;
-        self.by_age.insert(stamp, key);
-        self.entries.insert(
+        self.remove(key);
+        let slot = Slot {
             key,
-            Entry {
-                value,
-                bytes,
-                stamp,
-            },
-        );
+            value,
+            bytes,
+            newer: NIL,
+            older: NIL,
+        };
+        let i = match self.free.pop() {
+            Some(i) => {
+                self.slots[i] = Some(slot);
+                i
+            }
+            None => {
+                self.slots.push(Some(slot));
+                self.slots.len() - 1
+            }
+        };
+        self.index.insert(key, i);
+        self.used += bytes;
+        self.link_newest(i);
     }
 }
 
@@ -220,6 +326,18 @@ impl<T> ExpertTier<T> {
         held
     }
 
+    /// Refreshes the expert and counts a hit if it is held; counts
+    /// nothing otherwise. Returns whether it was held: one lookup for
+    /// what `contains` and then `touch` would do on a hit.
+    pub fn hit(&self, block: u32, expert: u32) -> bool {
+        let mut state = self.state.lock().expect("expert tier lock");
+        let held = state.lru.get((block, expert)).is_some();
+        if held {
+            state.hits += 1;
+        }
+        held
+    }
+
     /// The expert if it is held, without admitting it or refreshing it.
     ///
     /// A prompt chunk touches more experts than the tier holds, once
@@ -227,11 +345,7 @@ impl<T> ExpertTier<T> {
     /// decode keeps returning to with experts it may never use again.
     pub fn peek(&self, block: u32, expert: u32) -> Option<Arc<T>> {
         let mut state = self.state.lock().expect("expert tier lock");
-        let value = state
-            .lru
-            .entries
-            .get(&(block, expert))
-            .map(|entry| entry.value.clone());
+        let value = state.lru.peek((block, expert)).cloned();
         if value.is_some() {
             state.prompt_hits += 1;
         } else {
@@ -246,17 +360,16 @@ impl<T> ExpertTier<T> {
         let state = self.state.lock().expect("expert tier lock");
         state
             .lru
-            .entries
             .iter()
             .filter(|((b, _), _)| *b == block)
-            .map(|(&(_, e), entry)| (e, entry.value.clone()))
+            .map(|((_, e), value)| (e, value.clone()))
             .collect()
     }
 
     /// Whether the expert is held, without counting a use or refreshing it.
     pub fn contains(&self, block: u32, expert: u32) -> bool {
         let state = self.state.lock().expect("expert tier lock");
-        state.lru.entries.contains_key(&(block, expert))
+        state.lru.contains((block, expert))
     }
 
     /// The experts of `block` the tier holds, in no particular order.
@@ -264,10 +377,9 @@ impl<T> ExpertTier<T> {
         let state = self.state.lock().expect("expert tier lock");
         state
             .lru
-            .entries
-            .keys()
-            .filter(|(b, _)| *b == block)
-            .map(|&(_, e)| e)
+            .iter()
+            .filter(|((b, _), _)| *b == block)
+            .map(|((_, e), _)| e)
             .collect()
     }
 
@@ -276,13 +388,11 @@ impl<T> ExpertTier<T> {
     /// user lets go of it.
     pub fn remove(&self, block: u32, expert: u32) -> bool {
         let mut state = self.state.lock().expect("expert tier lock");
-        let Some(entry) = state.lru.entries.remove(&(block, expert)) else {
+        let Some(bytes) = state.lru.remove((block, expert)) else {
             return false;
         };
-        state.lru.by_age.remove(&entry.stamp);
-        state.lru.used -= entry.bytes;
         state.evictions += 1;
-        account(entry.bytes, 0);
+        account(bytes, 0);
         true
     }
 
@@ -311,7 +421,7 @@ impl<T> ExpertTier<T> {
             prompt_hits: state.prompt_hits,
             prompt_misses: state.prompt_misses,
             used_bytes: state.lru.used,
-            entries: state.lru.entries.len() as u64,
+            entries: state.lru.len() as u64,
         }
     }
 }
@@ -498,6 +608,113 @@ mod tests {
         // What this tier contributes is exactly what it holds.
         assert!(total() >= base + held(&tier));
         drop(tier);
+    }
+
+    /// The slab's recency list against a plain list kept oldest first,
+    /// over random uses, insertions (making room first, as the tier
+    /// does), replacements, removals and budget changes: the same
+    /// entries, bytes and eviction order throughout.
+    #[test]
+    fn the_recency_list_matches_a_plain_lru() {
+        let mut seed = 0x853c_49e6_748f_ea9bu64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut lru: ByteLru<u32> = ByteLru::new(100);
+        let mut plain: Vec<(Key, u64)> = Vec::new();
+        let mut capacity = 100u64;
+        for step in 0..20_000 {
+            let key = ((next() % 3) as u32, (next() % 12) as u32);
+            match next() % 10 {
+                0..=3 => {
+                    let got = lru.get(key).map(|v| *v);
+                    let at = plain.iter().position(|(k, _)| *k == key);
+                    assert_eq!(got.is_some(), at.is_some(), "step {step}");
+                    if let Some(at) = at {
+                        let e = plain.remove(at);
+                        plain.push(e);
+                        assert_eq!(got, Some(key.0 * 100 + key.1));
+                    }
+                }
+                4 => {
+                    // A replacement in place, the race two loads of one
+                    // expert can run: the old entry goes, bytes and all.
+                    let bytes = 1 + next() % 30;
+                    if let Some(at) = plain.iter().position(|(k, _)| *k == key) {
+                        plain.remove(at);
+                    }
+                    lru.insert(key, Arc::new(key.0 * 100 + key.1), bytes);
+                    plain.push((key, bytes));
+                }
+                5 | 6 => {
+                    let bytes = 1 + next() % 30;
+                    if let Some(at) = plain.iter().position(|(k, _)| *k == key) {
+                        plain.remove(at);
+                    }
+                    lru.remove(key);
+                    let evicted = lru.make_room(bytes);
+                    let mut used: u64 = plain.iter().map(|(_, b)| b).sum();
+                    let mut want = 0;
+                    while used + bytes > capacity && !plain.is_empty() {
+                        used -= plain.remove(0).1;
+                        want += 1;
+                    }
+                    assert_eq!(evicted, want, "step {step}");
+                    lru.insert(key, Arc::new(key.0 * 100 + key.1), bytes);
+                    plain.push((key, bytes));
+                }
+                7 => {
+                    let at = plain.iter().position(|(k, _)| *k == key);
+                    let bytes = at.map(|at| plain.remove(at).1);
+                    assert_eq!(lru.remove(key), bytes, "step {step}");
+                }
+                8 => {
+                    assert_eq!(lru.peek(key).is_some(), lru.contains(key));
+                }
+                _ => {
+                    capacity = 40 + next() % 120;
+                    lru.capacity = capacity;
+                    let evicted = lru.make_room(0);
+                    let mut used: u64 = plain.iter().map(|(_, b)| b).sum();
+                    let mut want = 0;
+                    while used > capacity && !plain.is_empty() {
+                        used -= plain.remove(0).1;
+                        want += 1;
+                    }
+                    assert_eq!(evicted, want, "step {step}");
+                }
+            }
+            assert_eq!(lru.used, plain.iter().map(|(_, b)| b).sum::<u64>());
+            assert_eq!(lru.len(), plain.len());
+            // Walk the list oldest to newest.
+            let mut order = Vec::new();
+            let mut i = lru.oldest;
+            while i != NIL {
+                order.push(lru.slot(i).key);
+                i = lru.slot(i).newer;
+            }
+            let want: Vec<Key> = plain.iter().map(|(k, _)| *k).collect();
+            assert_eq!(order, want, "step {step}");
+        }
+    }
+
+    #[test]
+    fn a_hit_refreshes_and_counts_only_when_held() {
+        let tier = ExpertTier::new(20);
+        let loads = Cell::new(0);
+        fetch(&tier, 1, 10, &loads);
+        fetch(&tier, 2, 10, &loads);
+        assert!(tier.hit(0, 1));
+        assert!(!tier.hit(0, 9));
+        let stats = tier.stats();
+        assert_eq!((stats.hits, stats.misses), (1, 2), "a miss is not counted");
+        fetch(&tier, 3, 10, &loads);
+        assert!(tier.contains(0, 1), "the hit made 1 newer than 2");
+        assert!(!tier.contains(0, 2));
+        assert!(!tier.contains(0, 9), "a hit never admits");
     }
 
     #[test]
