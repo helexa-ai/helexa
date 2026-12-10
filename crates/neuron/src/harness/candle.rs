@@ -8,7 +8,7 @@
 //!   compatible chat completion routed to the loaded model's forward
 //!   pass on a per-model serialised generation loop.
 
-use super::sampler::Sampler;
+use super::sampler::{Penalties, Sampler};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use candle_core::quantized::gguf_file;
@@ -1868,6 +1868,14 @@ fn logits_health(t: &Tensor) -> LogitsHealth {
 /// the async caller has the values in hand. Avoids the round-trip of
 /// rebuilding a Tensor just to call to_vec1 again.
 #[allow(dead_code)]
+/// A step's logits as the host tensor the sampler reads, taking the
+/// vector rather than copying it: a megabyte a token at Qwen's 248k
+/// vocabulary.
+fn cpu_logits(values: Vec<f32>) -> candle_core::Result<Tensor> {
+    let len = values.len();
+    Tensor::from_vec(values, len, &Device::Cpu)
+}
+
 pub(crate) fn logits_health_slice(values: &[f32]) -> LogitsHealth {
     let mut nan = 0usize;
     let mut pos_inf = 0usize;
@@ -2437,45 +2445,6 @@ async fn acquire_pool_lock<'a>(
     }
 }
 
-/// Subtract OpenAI-semantics presence/frequency penalties from `logits`.
-///
-/// `logit -= frequency * count + presence * (count > 0)`, scored over
-/// the whole generated sequence. Both default to `0.0`, which is
-/// exactly a no-op — an operator or caller who sets neither sees the
-/// previous behaviour, and the tensor is returned untouched rather than
-/// round-tripped through the CPU.
-///
-/// Deliberately additive on logits, not multiplicative like
-/// `repeat_penalty`: that is what the OpenAI parameters mean, and a
-/// client that sends `presence_penalty: 1.5` expecting OpenAI behaviour
-/// must get it.
-fn apply_sequence_penalties(
-    logits: &Tensor,
-    history: &[u32],
-    presence: f32,
-    frequency: f32,
-) -> Result<Tensor> {
-    if (presence == 0.0 && frequency == 0.0) || history.is_empty() {
-        return Ok(logits.clone());
-    }
-    let device = logits.device().clone();
-    let mut values = logits.to_dtype(candle_core::DType::F32)?.to_vec1::<f32>()?;
-    let mut counts: std::collections::HashMap<u32, f32> = std::collections::HashMap::new();
-    for t in history {
-        *counts.entry(*t).or_insert(0.0) += 1.0;
-    }
-    for (token, count) in counts {
-        let Some(slot) = values.get_mut(token as usize) else {
-            // A history token outside the vocabulary would be a bug
-            // elsewhere; skip it rather than panicking mid-generation.
-            continue;
-        };
-        *slot -= frequency * count + presence;
-    }
-    let len = values.len();
-    Ok(Tensor::from_vec(values, len, &device)?)
-}
-
 /// Apply the repetition penalty (if any) to the prediction logits and
 /// then sample. Centralises the prefill / generation-loop call sites
 /// so they share identical sampling behaviour.
@@ -2491,33 +2460,22 @@ pub(crate) fn sample_with_penalty(
     sampling: &super::sampling::SamplingParams,
     governor: Option<&mut super::reasoning_budget::ReasoningGovernor>,
 ) -> Result<u32> {
-    let penalised = if (sampling.repeat_penalty - 1.0).abs() < f32::EPSILON
-        || sampling.repeat_last_n == 0
-        || history.is_empty()
-    {
-        logits.clone()
-    } else {
-        let start = history.len().saturating_sub(sampling.repeat_last_n);
-        candle_transformers::utils::apply_repeat_penalty(
-            logits,
-            sampling.repeat_penalty,
-            &history[start..],
-        )?
-    };
     // Sequence-wide penalties, over everything generated so far rather
-    // than a trailing window. This is what a reasoning model needs: at
-    // `repeat_last_n = 64` inside a 28,672-token think block, a passage
-    // restated 5,000 tokens later is invisible to the windowed penalty,
-    // and Qwen's own guidance for the endless-repetition failure their
-    // models show during long thinking is presence_penalty (0..2, 1.5
-    // when severe) — not a wider window.
-    let penalised = apply_sequence_penalties(
-        &penalised,
-        history,
-        sampling.presence_penalty,
-        sampling.frequency_penalty,
-    )?;
-    let sampled = logits_processor.sample(&penalised)?;
+    // than a trailing window, follow the windowed repetition penalty.
+    // This is what a reasoning model needs: at `repeat_last_n = 64`
+    // inside a 28,672-token think block, a passage restated 5,000 tokens
+    // later is invisible to the windowed penalty, and Qwen's own guidance
+    // for the endless-repetition failure their models show during long
+    // thinking is presence_penalty (0..2, 1.5 when severe) — not a wider
+    // window. The sampler applies them to the few tokens they touch
+    // without copying the vocabulary's logits.
+    let penalties = Penalties {
+        repeat: sampling.repeat_penalty,
+        repeat_last_n: sampling.repeat_last_n,
+        presence: sampling.presence_penalty,
+        frequency: sampling.frequency_penalty,
+    };
+    let sampled = logits_processor.sample_penalised(logits, history, &penalties)?;
     // The reasoning budget governs which token is *emitted*, not which
     // is sampled: over budget inside a think block, the model gets its
     // own close marker so it transitions to answering (#223).
@@ -6626,7 +6584,7 @@ impl CandleHarness {
                         vram_free_mb = post_prefill_vram_free_mb,
                         "TP chat_completion (stream): prefill complete"
                     );
-                    let logits = match Tensor::new(logits_vec.as_slice(), &Device::Cpu) {
+                    let logits = match cpu_logits(logits_vec) {
                         Ok(t) => t,
                         Err(e) => {
                             failure = Some(format!("prefill build cpu logits: {e:#}"));
@@ -6637,7 +6595,7 @@ impl CandleHarness {
                         match sample_with_penalty(&logits, &all_tokens, &mut logits_processor, &sampling, governor.as_mut()) {
                             Ok(t) => t,
                             Err(e) => {
-                                let health = logits_health_slice(&logits_vec);
+                                let health = logits_health(&logits);
                                 tracing::warn!(
                                     model = %model_id,
                                     ?health,
@@ -6759,7 +6717,7 @@ impl CandleHarness {
                             };
                             phase_forward += t_forward.elapsed();
                             let t_sample = std::time::Instant::now();
-                            let logits = match Tensor::new(logits_vec.as_slice(), &Device::Cpu) {
+                            let logits = match cpu_logits(logits_vec) {
                                 Ok(t) => t,
                                 Err(e) => {
                                     failure =
@@ -6776,7 +6734,7 @@ impl CandleHarness {
                             ) {
                                 Ok(t) => t,
                                 Err(e) => {
-                                    let health = logits_health_slice(&logits_vec);
+                                    let health = logits_health(&logits);
                                     tracing::warn!(
                                         model = %model_id,
                                         step = index,
@@ -8020,7 +7978,7 @@ async fn run_inference_with_images_via_worker(
         .forward_logits_with_images(handle, prompt_tokens.to_vec(), 0, images, image_token_id)
         .await
         .map_err(|e| anyhow::anyhow!("forward_logits_with_images: {e:#}"))?;
-    let logits = Tensor::new(logits_vec.as_slice(), &Device::Cpu)?;
+    let logits = cpu_logits(logits_vec)?;
     let mut next_token = match sample_with_penalty(
         &logits,
         &generated,
@@ -8030,7 +7988,7 @@ async fn run_inference_with_images_via_worker(
     ) {
         Ok(t) => t,
         Err(e) => {
-            let health = logits_health_slice(&logits_vec);
+            let health = logits_health(&logits);
             tracing::warn!(
                 ?health,
                 "chat_completion (worker, vision): prefill sample failed; logits unhealthy"
@@ -8049,7 +8007,7 @@ async fn run_inference_with_images_via_worker(
             .forward_logits(handle, vec![next_token], prompt_len + index)
             .await
             .map_err(|e| anyhow::anyhow!("decode step {index}: {e:#}"))?;
-        let logits = Tensor::new(logits_vec.as_slice(), &Device::Cpu)?;
+        let logits = cpu_logits(logits_vec)?;
         next_token = match sample_with_penalty(
             &logits,
             &generated,
@@ -8059,7 +8017,7 @@ async fn run_inference_with_images_via_worker(
         ) {
             Ok(t) => t,
             Err(e) => {
-                let health = logits_health_slice(&logits_vec);
+                let health = logits_health(&logits);
                 tracing::warn!(
                     step = index,
                     ?health,
@@ -8472,7 +8430,7 @@ async fn run_inference_via_worker(
             None,
         ),
     };
-    let logits = Tensor::new(logits_vec.as_slice(), &Device::Cpu)?;
+    let logits = cpu_logits(logits_vec)?;
     let mut next_token = match sample_with_penalty(
         &logits,
         &generated,
@@ -8482,7 +8440,7 @@ async fn run_inference_via_worker(
     ) {
         Ok(t) => t,
         Err(e) => {
-            let health = logits_health_slice(&logits_vec);
+            let health = logits_health(&logits);
             tracing::warn!(
                 ?health,
                 "chat_completion (worker): prefill sample failed; logits unhealthy"
@@ -8501,7 +8459,7 @@ async fn run_inference_via_worker(
                 .forward_logits(handle, vec![next_token], prompt_len + index)
                 .await
                 .map_err(|e| anyhow::anyhow!("decode step {index}: {e:#}"))?;
-            let logits = Tensor::new(logits_vec.as_slice(), &Device::Cpu)?;
+            let logits = cpu_logits(logits_vec)?;
             next_token = match sample_with_penalty(
                 &logits,
                 &generated,
@@ -8511,7 +8469,7 @@ async fn run_inference_via_worker(
             ) {
                 Ok(t) => t,
                 Err(e) => {
-                    let health = logits_health_slice(&logits_vec);
+                    let health = logits_health(&logits);
                     tracing::warn!(
                         step = index,
                         ?health,
@@ -8670,7 +8628,7 @@ async fn stream_inference_via_worker(
     };
     let prefill_elapsed = prefill_start.elapsed();
     prefill_rate.record(prefill_prompt_len, prefill_elapsed);
-    let logits = Tensor::new(logits_vec.as_slice(), &Device::Cpu)?;
+    let logits = cpu_logits(logits_vec)?;
     let mut next_token = match sample_with_penalty(
         &logits,
         &all_tokens,
@@ -8680,7 +8638,7 @@ async fn stream_inference_via_worker(
     ) {
         Ok(t) => t,
         Err(e) => {
-            let health = logits_health_slice(&logits_vec);
+            let health = logits_health(&logits);
             tracing::warn!(
                 ?health,
                 "chat_completion (stream/worker): prefill sample failed; logits unhealthy"
@@ -8811,7 +8769,7 @@ async fn stream_inference_via_worker(
         phase_forward += t_forward.elapsed();
 
         let t_sample = std::time::Instant::now();
-        let logits = Tensor::new(logits_vec.as_slice(), &Device::Cpu)?;
+        let logits = cpu_logits(logits_vec)?;
         next_token = match sample_with_penalty(
             &logits,
             &all_tokens,
@@ -8821,7 +8779,7 @@ async fn stream_inference_via_worker(
         ) {
             Ok(t) => t,
             Err(e) => {
-                let health = logits_health_slice(&logits_vec);
+                let health = logits_health(&logits);
                 tracing::warn!(
                     step = index,
                     ?health,
@@ -9540,6 +9498,25 @@ mod tests {
     /// however often. Frequency scales with the count. These are the
     /// OpenAI semantics, and a client sending `presence_penalty: 1.5`
     /// expecting them must get them.
+    /// The sequence penalties alone, as the sampler applies them.
+    fn apply_sequence_penalties(
+        logits: &candle_core::Tensor,
+        history: &[u32],
+        presence: f32,
+        frequency: f32,
+    ) -> candle_core::Result<candle_core::Tensor> {
+        let raw = logits.to_vec1::<f32>()?;
+        let out = super::super::sampler::Penalties {
+            repeat: 1.0,
+            repeat_last_n: 0,
+            presence,
+            frequency,
+        }
+        .penalised(&raw, history);
+        let len = out.len();
+        candle_core::Tensor::from_vec(out, len, &candle_core::Device::Cpu)
+    }
+
     #[test]
     fn sequence_penalties_follow_openai_semantics() {
         use candle_core::{Device, Tensor};
