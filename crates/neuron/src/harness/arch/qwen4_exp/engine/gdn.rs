@@ -139,12 +139,7 @@ impl PendingWrite {
     /// `residual` is `hc * n_embd` f32 and the pending buffers still hold
     /// the half's output, all live device buffers; `stream` is the
     /// device's.
-    pub(crate) unsafe fn write(
-        &self,
-        s: &GdnShapes,
-        residual: u64,
-        stream: *mut c_void,
-    ) -> Result<()> {
+    pub unsafe fn write(&self, s: &GdnShapes, residual: u64, stream: *mut c_void) -> Result<()> {
         // SAFETY: as the caller guarantees; the write supports the exact
         // alias of its input and output.
         check(

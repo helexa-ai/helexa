@@ -27,7 +27,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr};
 use candle_core::{DType, Device, IndexOp, Storage, Tensor};
 use candle_nn::var_builder::ShardedSafeTensors;
 
@@ -38,6 +38,26 @@ use neuron::harness::arch::qwen4_exp::engine::weights::Gguf;
 use neuron::harness::arch::qwen4_exp::gguf_dense::{GgufDenseSource, Heads};
 use neuron::harness::arch::qwen4_exp::hyper::HyperConnection;
 use neuron::harness::arch::qwen4_exp::linear_attn;
+
+/// A decode half run as the probes check it: `input` (`hc * n_embd` f32)
+/// copied into `out`, the half run there in place, and its write made
+/// rather than left for a next half to fold in.
+fn half_into(
+    input: &Tensor,
+    out: &mut CudaSlice<f32>,
+    shapes: &gdn::GdnShapes,
+    stream: *mut std::ffi::c_void,
+    half: impl FnOnce(u64) -> Result<gdn::PendingWrite>,
+) -> Result<()> {
+    let host: Vec<f32> = input.flatten_all()?.to_vec1()?;
+    let copy = out.stream().clone();
+    copy.memcpy_htod(&host, out)?;
+    let r = out.device_ptr(out.stream()).0;
+    let pending = half(r)?;
+    // SAFETY: `out` is the half's residual, `hc * n_embd` f32; the pending
+    // buffers are the half's scratch, still live; `stream` is the device's.
+    unsafe { pending.write(shapes, r, stream) }
+}
 
 fn address(t: &Tensor) -> Result<u64> {
     let (storage, layout) = t.storage_and_layout();
@@ -146,7 +166,7 @@ fn main() -> Result<()> {
     let weights = gdn::GdnWeights::load(&gguf, layer, &shapes)?;
     let mut state = gdn::GdnState::zeroed(&cuda, &shapes)?;
     let mut scratch = gdn::GdnScratch::new(&cuda, &shapes)?;
-    let out = cuda.alloc_zeros::<f32>(shapes.hc * shapes.n_embd)?;
+    let mut out = cuda.alloc_zeros::<f32>(shapes.hc * shapes.n_embd)?;
     let stream = cuda.cuda_stream().cu_stream() as *mut std::ffi::c_void;
 
     // A deliberate fault, to show the probe can see one: the engine's
@@ -173,15 +193,9 @@ fn main() -> Result<()> {
         let want = hc.combine(&split.residual, &mixed, inject)?;
 
         let h32 = h.to_dtype(DType::F32)?.contiguous()?;
-        gdn::forward(
-            &weights,
-            &mut state,
-            &mut scratch,
-            &shapes,
-            address(&h32)?,
-            out.device_ptr(out.stream()).0,
-            stream,
-        )?;
+        half_into(&h32, &mut out, &shapes, stream, |r| {
+            gdn::forward(&weights, &mut state, &mut scratch, &shapes, None, r, stream)
+        })?;
         cuda.cuda_stream().synchronize()?;
 
         let input: Vec<f32> = h32.flatten_all()?.to_vec1()?;
@@ -310,16 +324,11 @@ fn run_gdn_prefill(
     }
     let mut scratch = gdn::GdnScratch::new(cuda, &shapes)?;
     let next32 = next.to_dtype(DType::F32)?.contiguous()?;
-    let out = cuda.alloc_zeros::<f32>(wide)?;
-    gdn::forward(
-        &weights,
-        &mut state,
-        &mut scratch,
-        &shapes,
-        address(&next32)?,
-        out.device_ptr(out.stream()).0,
-        cuda.cuda_stream().cu_stream() as *mut std::ffi::c_void,
-    )?;
+    let mut out = cuda.alloc_zeros::<f32>(wide)?;
+    let stream = cuda.cuda_stream().cu_stream() as *mut std::ffi::c_void;
+    half_into(&next32, &mut out, &shapes, stream, |r| {
+        gdn::forward(&weights, &mut state, &mut scratch, &shapes, None, r, stream)
+    })?;
     let got_next = cuda.clone_dtoh(&out)?;
     let next_in: Vec<f32> = next32.flatten_all()?.to_vec1()?;
 
@@ -416,7 +425,7 @@ fn run_moe(
     let gguf = Gguf::open(gguf_path, &cuda)?;
     let weights = moe::MoeWeights::load(&gguf, layer, &shapes, &mshapes)?;
     let mut scratch = moe::MoeScratch::new(&cuda, &shapes, &mshapes)?;
-    let out = cuda.alloc_zeros::<f32>(shapes.hc * shapes.n_embd)?;
+    let mut out = cuda.alloc_zeros::<f32>(shapes.hc * shapes.n_embd)?;
     let stream = cuda.cuda_stream().cu_stream() as *mut std::ffi::c_void;
     // The shared expert on its own stream, as the decoder runs it.
     let branch = moe::Branch::new(&cuda)?;
@@ -439,18 +448,20 @@ fn run_moe(
         let want = hc.combine(&split.residual, &mixed, inject)?;
 
         let h32 = h.to_dtype(DType::F32)?.contiguous()?;
-        moe::forward(
-            &weights,
-            &experts,
-            layer,
-            &mut scratch,
-            &shapes,
-            &mshapes,
-            address(&h32)?,
-            out.device_ptr(out.stream()).0,
-            stream,
-            branch.as_ref(),
-        )?;
+        half_into(&h32, &mut out, &shapes, stream, |r| {
+            moe::forward(
+                &weights,
+                &experts,
+                layer,
+                &mut scratch,
+                &shapes,
+                &mshapes,
+                None,
+                r,
+                stream,
+                branch.as_ref(),
+            )
+        })?;
         cuda.cuda_stream().synchronize()?;
         let input: Vec<f32> = h32.flatten_all()?.to_vec1()?;
         let want: Vec<f32> = want.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
@@ -924,19 +935,23 @@ fn run_qsa_prefill(
     host[36..].copy_from_slice(&[pos, n_kv, n_kv / 4, n_kv.min(ashapes.cap as i32)]);
     cuda.memcpy_htod(&host, &mut positions)?;
     let h32 = h.to_dtype(DType::F32)?.contiguous()?;
-    let out = cuda.alloc_zeros::<f32>(wide)?;
-    attn::forward(
-        &weights,
-        &mut cache,
-        &mut scratch,
-        &shapes,
-        &ashapes,
-        positions.device_ptr(positions.stream()).0,
-        positions.device_ptr(positions.stream()).0 + 36 * 4,
-        address(&h32)?,
-        out.device_ptr(out.stream()).0,
-        cuda.cuda_stream().cu_stream() as *mut std::ffi::c_void,
-    )?;
+    let mut out = cuda.alloc_zeros::<f32>(wide)?;
+    let pos = positions.device_ptr(positions.stream()).0;
+    let stream = cuda.cuda_stream().cu_stream() as *mut std::ffi::c_void;
+    half_into(&h32, &mut out, &shapes, stream, |r| {
+        attn::forward(
+            &weights,
+            &mut cache,
+            &mut scratch,
+            &shapes,
+            &ashapes,
+            pos,
+            pos + 36 * 4,
+            None,
+            r,
+            stream,
+        )
+    })?;
     let got = cuda.clone_dtoh(&out)?;
     let input: Vec<f32> = h32.flatten_all()?.to_vec1()?;
     let delta = |r: &[f32]| -> Vec<f32> { r.iter().zip(&input).map(|(a, b)| a - b).collect() };
@@ -988,7 +1003,7 @@ fn run_attn(
     let mut scratch = attn::AttnScratch::new(&cuda, &shapes, &ashapes)?;
     // 32 rotary positions, then (16-byte aligned) QSA's step.
     let mut positions = cuda.alloc_zeros::<i32>(40)?;
-    let out = cuda.alloc_zeros::<f32>(shapes.hc * shapes.n_embd)?;
+    let mut out = cuda.alloc_zeros::<f32>(shapes.hc * shapes.n_embd)?;
     let stream = cuda.cuda_stream().cu_stream() as *mut std::ffi::c_void;
 
     let mut worst = 0f64;
@@ -1017,18 +1032,21 @@ fn run_attn(
         host[36..].copy_from_slice(&[pos, n_kv, n_kv / 4, n_kv.min(ashapes.cap as i32)]);
         cuda.memcpy_htod(&host, &mut positions)?;
         let h32 = h.to_dtype(DType::F32)?.contiguous()?;
-        attn::forward(
-            &weights,
-            &mut cache,
-            &mut scratch,
-            &shapes,
-            &ashapes,
-            positions.device_ptr(positions.stream()).0,
-            positions.device_ptr(positions.stream()).0 + 36 * 4,
-            address(&h32)?,
-            out.device_ptr(out.stream()).0,
-            stream,
-        )?;
+        let pos = positions.device_ptr(positions.stream()).0;
+        half_into(&h32, &mut out, &shapes, stream, |r| {
+            attn::forward(
+                &weights,
+                &mut cache,
+                &mut scratch,
+                &shapes,
+                &ashapes,
+                pos,
+                pos + 36 * 4,
+                None,
+                r,
+                stream,
+            )
+        })?;
         cuda.cuda_stream().synchronize()?;
         let input: Vec<f32> = h32.flatten_all()?.to_vec1()?;
         let want: Vec<f32> = want.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
