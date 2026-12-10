@@ -76,6 +76,9 @@ pub struct AttnWeights {
     pub(crate) hc_down: DeviceTensor,
     pub(crate) hc_up: DeviceTensor,
     pub(crate) hc_inject: DeviceTensor,
+    /// The same rows as stored, Q8_0, for the decode read (the prompt
+    /// path's GEMMs take `hc_inject`).
+    pub(crate) hc_inject_q8: DeviceTensor,
     pub(crate) q: DeviceTensor,
     pub(crate) k: DeviceTensor,
     pub(crate) v: DeviceTensor,
@@ -124,6 +127,7 @@ impl AttnWeights {
             hc_down,
             hc_up,
             hc_inject: gguf.upload_bf16(&name("hc_attn_inject.weight"))?,
+            hc_inject_q8: gguf.upload_q8_0(&name("hc_attn_inject.weight"))?,
             q: projection("attn_q.weight", s.n_embd, 2 * a.q_width())?,
             k: projection("attn_k.weight", s.n_embd, a.kv_width())?,
             v: projection("attn_v.weight", s.n_embd, a.kv_width())?,
@@ -454,6 +458,8 @@ impl AttnCache {
 
 pub struct AttnScratch {
     gr: CudaSlice<u8>,
+    /// The hyper-connection read's q8_1 counters (see `gdn::hc_read`).
+    q8_cnt: CudaSlice<u32>,
     mixed: CudaSlice<f32>,
     inject: CudaSlice<f32>,
     x_q8: CudaSlice<u8>,
@@ -481,6 +487,7 @@ impl AttnScratch {
         let q8 = |n: usize| n / Q8_1_BLOCK_VALUES * Q8_1_BLOCK_BYTES;
         Ok(Self {
             gr: device.alloc_zeros::<u8>(gr_bytes)?,
+            q8_cnt: device.alloc_zeros::<u32>(s.n_embd / Q8_1_BLOCK_VALUES)?,
             mixed: device.alloc_zeros::<f32>(s.n_embd)?,
             inject: device.alloc_zeros::<f32>(s.hc)?,
             x_q8: device.alloc_zeros::<u8>(q8(s.n_embd))?,
@@ -557,23 +564,22 @@ pub fn forward(
     // `AttnCache` and `AttnWeights`; `positions` holds at least `heads`
     // entries; every launch is on `stream`.
     unsafe {
-        check(
-            gdn::hc_read(
-                residual,
-                &w.hc_norm,
-                &w.hc_down,
-                &w.hc_up,
-                &w.hc_inject,
-                s,
-                address(&sc.gr),
-                address(&sc.mixed),
-                address(&sc.inject),
-                stream,
-            ),
-            "attn gr_read",
+        gdn::hc_read(
+            residual,
+            &w.hc_norm,
+            &w.hc_down,
+            &w.hc_up,
+            &w.hc_inject,
+            &w.hc_inject_q8,
+            s,
+            address(&sc.gr),
+            address(&sc.mixed),
+            address(&sc.inject),
+            address(&sc.x_q8),
+            address(&sc.q8_cnt),
+            stream,
         )?;
     }
-    quantize(address(&sc.mixed), s.n_embd, address(&sc.x_q8), stream);
     mmvq(&w.q, address(&sc.x_q8), address(&sc.q_raw), stream);
     mmvq(&w.k, address(&sc.x_q8), address(&sc.k_raw), stream);
     mmvq(&w.v, address(&sc.x_q8), address(&sc.v), stream);

@@ -389,6 +389,7 @@ kernels! {
         q8_down: *const c_void,
         q8_up: *const c_void,
         w_inject: *const u16,
+        q8_inject: *const c_void,
         eps: f32,
         n_embd: i64,
         hc: i64,
@@ -396,6 +397,9 @@ kernels! {
         workspace: *mut c_void,
         mixed: *mut f32,
         inject: *mut f32,
+        q8_mixed: *mut c_void,
+        q8_cnt: *mut u32,
+        q8_written: *mut i32,
         stream: *mut c_void,
     ) -> i32;
     /// `n_blocks` Q8_0 blocks to BF16.
@@ -503,6 +507,34 @@ kernels! {
         x: *mut f32,
         gate: *const f32,
         n: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    /// [`neuron_bf16_gemv`] of `w` (`n_out` rows) into `y`, and of the
+    /// single row `w_aux` into `y_aux`, in one launch where the kernel
+    /// set has it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn neuron_bf16_gemv_aux1(
+        x: *const f32,
+        w: *const u16,
+        y: *mut f32,
+        n_in: i64,
+        n_out: i64,
+        w_aux: *const u16,
+        y_aux: *mut f32,
+        stream: *mut c_void,
+    ) -> i32;
+    /// [`neuron_moe_combine`] with the shared row scaled by the sigmoid
+    /// of `gate[0]` first, bitwise [`neuron_scale_by_sigmoid`] then the
+    /// combine. `n_embd` a multiple of 4; spans 16-byte aligned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn neuron_moe_combine_gated(
+        parts: *const f32,
+        weights: *const f32,
+        shared: *const f32,
+        gate: *const f32,
+        output: *mut f32,
+        n_embd: i64,
+        k: i64,
         stream: *mut c_void,
     ) -> i32;
     pub fn neuron_append_rows(
