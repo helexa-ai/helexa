@@ -211,6 +211,28 @@ fn build_strata_kernels(build_dir: &std::path::Path) {
     println!("cargo:rustc-link-lib=static=neuronstrata");
 }
 
+/// The vendored decode kernels upstream compiles with `--use_fast_math`
+/// (its `strata_gpu_engine.cmake`: the files written to llama.cpp's CUDA
+/// arithmetic, `native_mmvq` and its siblings). Built without it they
+/// round differently from the engine they were measured in: an `expf`
+/// where upstream has `__expf`, an IEEE divide where it has the fast one.
+/// `native_router` is on upstream's list too but stays exact here: the
+/// decode routes with `neuron_strata_route_plan_one`, written to its exact
+/// arithmetic (and pinned to it by `neuron-route-plan-probe`), as
+/// upstream's own decode router (`route_and_plan`) is exact.
+#[cfg(feature = "strata-kernels")]
+const UPSTREAM_FAST_MATH: &[&str] = &[
+    "native_bf16",
+    "native_gr_norm",
+    "native_moe",
+    "native_gdn",
+    "native_gr_postops",
+    "native_gdn_preprocess",
+    "native_rope",
+    "native_ple_postops",
+    "native_qsa_indexer",
+];
+
 /// Compiles one geometry's set of Strata sources into `build_dir`, object
 /// names prefixed with `prefix`, `extra` added to every nvcc line.
 #[cfg(feature = "strata-kernels")]
@@ -243,10 +265,17 @@ fn compile_strata_set(
                             return done;
                         };
                         let object = build_dir.join(format!("{prefix}{name}"));
-                        // Upstream builds its prompt library with these;
-                        // the prompt kernels' numbers are its numbers.
+                        // Upstream builds its prompt library with these,
+                        // and its llama.cpp-contract decode kernels with
+                        // fast math (`strata_gpu_engine.cmake`): their
+                        // numbers are its numbers.
                         let prompt: &[&str] = if name.starts_with("strata_pf_") {
                             &["--extended-lambda", "-use_fast_math"]
+                        } else if UPSTREAM_FAST_MATH
+                            .iter()
+                            .any(|k| *name == format!("strata_{k}.o"))
+                        {
+                            &["-use_fast_math"]
                         } else {
                             &[]
                         };
