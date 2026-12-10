@@ -88,6 +88,9 @@ pub struct GdnWeights {
     pub(crate) hc_down: DeviceTensor,
     pub(crate) hc_up: DeviceTensor,
     pub(crate) hc_inject: DeviceTensor,
+    /// The same rows as stored, Q8_0, for the decode read (the prompt
+    /// path's GEMMs take `hc_inject`).
+    pub(crate) hc_inject_q8: DeviceTensor,
     pub(crate) qkv: DeviceTensor,
     pub(crate) gate: DeviceTensor,
     pub(crate) out: DeviceTensor,
@@ -119,12 +122,19 @@ pub(crate) fn hc_projections(
 }
 
 /// The hyper-connection read of one residual row, on the kernel the
-/// projections' form takes. Returns the launch status.
+/// projections' form takes, then `mixed` as q8_1 blocks into `x_q8`. The
+/// Q8 read writes them itself where its kernels can, as Strata's decode
+/// does; the separate quantization runs otherwise. The read's quantizer
+/// divides as Strata's fast-math one does (`div.full.f32`), so at a value
+/// within a few ulp of a rounding tie its code can be one off the
+/// separate (IEEE) quantization's; `neuron-gr-read-probe` pins that.
 ///
 /// # Safety
 /// `residual` is `hc * n_embd` f32, `workspace` holds
-/// `neuron_gr_workspace_bytes`, `mixed` `n_embd` f32 and `inject` `hc`
-/// f32, all live device buffers; `stream` is the device's.
+/// `neuron_gr_workspace_bytes`, `mixed` `n_embd` f32, `inject` `hc` f32,
+/// `x_q8` room for `n_embd` values in q8_1 and `q8_cnt` `n_embd / 32`
+/// zeroed u32 that nothing else uses at the same time, all live device
+/// buffers; `stream` is the device's.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn hc_read(
     residual: u64,
@@ -132,50 +142,68 @@ pub(crate) unsafe fn hc_read(
     down: &DeviceTensor,
     up: &DeviceTensor,
     inject: &DeviceTensor,
+    inject_q8: &DeviceTensor,
     s: &GdnShapes,
     workspace: u64,
     mixed: u64,
     inject_out: u64,
+    x_q8: u64,
+    q8_cnt: u64,
     stream: *mut c_void,
-) -> i32 {
+) -> Result<()> {
     let (n_embd, hc, hc_lr) = (s.n_embd as i64, s.hc as i64, s.hc_lr as i64);
+    let mut written = 0i32;
     // SAFETY: as the caller guarantees; the weights are the checked
     // shapes, in the form each kernel reads.
     unsafe {
         if down.ggml_type == GGML_Q8_0 && up.ggml_type == GGML_Q8_0 {
-            ffi::neuron_gr_read_q8(
-                residual as *const f32,
-                norm.address() as *const f32,
-                down.address() as *const c_void,
-                up.address() as *const c_void,
-                inject.address() as *const u16,
-                s.eps,
-                n_embd,
-                hc,
-                hc_lr,
-                workspace as *mut c_void,
-                mixed as *mut f32,
-                inject_out as *mut f32,
-                stream,
-            )
+            check(
+                ffi::neuron_gr_read_q8(
+                    residual as *const f32,
+                    norm.address() as *const f32,
+                    down.address() as *const c_void,
+                    up.address() as *const c_void,
+                    inject.address() as *const u16,
+                    inject_q8.address() as *const c_void,
+                    s.eps,
+                    n_embd,
+                    hc,
+                    hc_lr,
+                    workspace as *mut c_void,
+                    mixed as *mut f32,
+                    inject_out as *mut f32,
+                    x_q8 as *mut c_void,
+                    q8_cnt as *mut u32,
+                    &mut written,
+                    stream,
+                ),
+                "gr_read",
+            )?;
         } else {
-            ffi::neuron_gr_read(
-                residual as *const f32,
-                norm.address() as *const f32,
-                down.address() as *const u16,
-                up.address() as *const u16,
-                inject.address() as *const u16,
-                s.eps,
-                n_embd,
-                hc,
-                hc_lr,
-                workspace as *mut c_void,
-                mixed as *mut f32,
-                inject_out as *mut f32,
-                stream,
-            )
+            check(
+                ffi::neuron_gr_read(
+                    residual as *const f32,
+                    norm.address() as *const f32,
+                    down.address() as *const u16,
+                    up.address() as *const u16,
+                    inject.address() as *const u16,
+                    s.eps,
+                    n_embd,
+                    hc,
+                    hc_lr,
+                    workspace as *mut c_void,
+                    mixed as *mut f32,
+                    inject_out as *mut f32,
+                    stream,
+                ),
+                "gr_read",
+            )?;
         }
     }
+    if written == 0 {
+        quantize(mixed, s.n_embd, x_q8, stream);
+    }
+    Ok(())
 }
 
 fn row_bytes(ggml_type: u32, n: u64) -> usize {
@@ -214,6 +242,7 @@ impl GdnWeights {
             hc_down,
             hc_up,
             hc_inject: gguf.upload_bf16(&name("hc_attn_inject.weight"))?,
+            hc_inject_q8: gguf.upload_q8_0(&name("hc_attn_inject.weight"))?,
             qkv: projection("attn_qkv.weight", s.n_embd, s.channels())?,
             gate: projection("attn_gate.weight", s.n_embd, s.value())?,
             out: projection("ssm_out.weight", s.value(), s.n_embd)?,
@@ -272,6 +301,8 @@ impl GdnState {
 /// Intermediate buffers, shared by every layer of a step.
 pub struct GdnScratch {
     gr: CudaSlice<u8>,
+    /// The hyper-connection read's q8_1 counters (see `gdn::hc_read`).
+    q8_cnt: CudaSlice<u32>,
     mixed: CudaSlice<f32>,
     inject: CudaSlice<f32>,
     x_q8: CudaSlice<u8>,
@@ -293,6 +324,7 @@ impl GdnScratch {
         let q8 = |n: usize| n / Q8_1_BLOCK_VALUES * Q8_1_BLOCK_BYTES;
         Ok(Self {
             gr: device.alloc_zeros::<u8>(gr_bytes)?,
+            q8_cnt: device.alloc_zeros::<u32>(s.n_embd / Q8_1_BLOCK_VALUES)?,
             mixed: device.alloc_zeros::<f32>(s.n_embd)?,
             inject: device.alloc_zeros::<f32>(s.hc)?,
             x_q8: device.alloc_zeros::<u8>(q8(s.n_embd))?,
@@ -353,22 +385,21 @@ pub fn forward(
     // the size its kernel reads or writes, as allocated in `GdnScratch`,
     // `GdnState` and `GdnWeights`, and every launch is on `stream`.
     unsafe {
-        check(
-            hc_read(
-                residual,
-                &w.hc_norm,
-                &w.hc_down,
-                &w.hc_up,
-                &w.hc_inject,
-                s,
-                address(&sc.gr),
-                address(&sc.mixed),
-                address(&sc.inject),
-                stream,
-            ),
-            "gr_read",
+        hc_read(
+            residual,
+            &w.hc_norm,
+            &w.hc_down,
+            &w.hc_up,
+            &w.hc_inject,
+            &w.hc_inject_q8,
+            s,
+            address(&sc.gr),
+            address(&sc.mixed),
+            address(&sc.inject),
+            address(&sc.x_q8),
+            address(&sc.q8_cnt),
+            stream,
         )?;
-        quantize(address(&sc.mixed), s.n_embd, address(&sc.x_q8), stream);
         mmvq(&w.qkv, address(&sc.x_q8), address(&sc.qkv), stream);
         check(
             ffi::neuron_gdn_conv_l2(

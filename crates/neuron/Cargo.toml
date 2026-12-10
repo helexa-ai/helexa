@@ -42,6 +42,16 @@ path = "src/bin/route_plan_probe.rs"
 required-features = ["strata-kernels"]
 
 [[bin]]
+name = "neuron-shared-expert-probe"
+path = "src/bin/shared_expert_probe.rs"
+required-features = ["strata-kernels"]
+
+[[bin]]
+name = "neuron-gr-read-probe"
+path = "src/bin/gr_read_probe.rs"
+required-features = ["strata-kernels"]
+
+[[bin]]
 name = "neuron-mtp-probe"
 path = "src/bin/mtp_probe.rs"
 

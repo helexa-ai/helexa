@@ -40,6 +40,9 @@ pub struct MoeWeights {
     pub(crate) hc_down: DeviceTensor,
     pub(crate) hc_up: DeviceTensor,
     pub(crate) hc_inject: DeviceTensor,
+    /// The same rows as stored, Q8_0, for the decode read (the prompt
+    /// path's GEMMs take `hc_inject`).
+    pub(crate) hc_inject_q8: DeviceTensor,
     pub(crate) router: DeviceTensor,
     pub(crate) shared_gate: DeviceTensor,
     pub(crate) shared_up: DeviceTensor,
@@ -80,6 +83,7 @@ impl MoeWeights {
             hc_down,
             hc_up,
             hc_inject: gguf.upload_bf16(&name("hc_ffn_inject.weight"))?,
+            hc_inject_q8: gguf.upload_q8_0(&name("hc_ffn_inject.weight"))?,
             router: gguf.upload_bf16(&name("ffn_gate_inp.weight"))?,
             shared_gate: projection("ffn_gate_shexp.weight", s.n_embd, m.n_ff)?,
             shared_up: projection("ffn_up_shexp.weight", s.n_embd, m.n_ff)?,
@@ -106,6 +110,8 @@ impl MoeWeights {
 
 pub struct MoeScratch {
     gr: CudaSlice<u8>,
+    /// The hyper-connection read's q8_1 counters (see `gdn::hc_read`).
+    q8_cnt: CudaSlice<u32>,
     mixed: CudaSlice<f32>,
     inject: CudaSlice<f32>,
     logits: CudaSlice<f32>,
@@ -139,6 +145,7 @@ impl MoeScratch {
         let q8 = |n: usize| n / Q8_1_BLOCK_VALUES * Q8_1_BLOCK_BYTES;
         Ok(Self {
             gr: device.alloc_zeros::<u8>(gr_bytes)?,
+            q8_cnt: device.alloc_zeros::<u32>(s.n_embd / Q8_1_BLOCK_VALUES)?,
             mixed: device.alloc_zeros::<f32>(s.n_embd)?,
             inject: device.alloc_zeros::<f32>(s.hc)?,
             logits: device.alloc_zeros::<f32>(m.experts)?,
@@ -186,7 +193,7 @@ fn quantize(x: u64, n: usize, q8: u64, stream: *mut c_void) {
 /// `residual_out = residual + gated(moe(gr_read(residual)))`.
 /// A second stream for the shared expert, which reads only the block
 /// input: forked from the step's stream once that is read, joined back
-/// before the combination. The shared expert's eight small launches then
+/// before the combination. The shared expert's six launches then
 /// overlap the router and the routed experts instead of following them,
 /// and a decode step captured into a graph keeps the fork as two
 /// branches. One per decoder: every layer forks and joins it in turn.
@@ -314,25 +321,24 @@ pub fn forward(
     // shared expert, on the branch forked from it and joined back before
     // its output is read.
     unsafe {
-        check(
-            gdn::hc_read(
-                residual,
-                &w.hc_norm,
-                &w.hc_down,
-                &w.hc_up,
-                &w.hc_inject,
-                s,
-                address(&sc.gr),
-                address(&sc.mixed),
-                address(&sc.inject),
-                stream,
-            ),
-            "ffn gr_read",
+        gdn::hc_read(
+            residual,
+            &w.hc_norm,
+            &w.hc_down,
+            &w.hc_up,
+            &w.hc_inject,
+            &w.hc_inject_q8,
+            s,
+            address(&sc.gr),
+            address(&sc.mixed),
+            address(&sc.inject),
+            address(&sc.x_q8),
+            address(&sc.q8_cnt),
+            stream,
         )?;
     }
-    // The block input in q8_1, once: the shared expert and the routed
-    // ones both read it.
-    quantize(address(&sc.mixed), s.n_embd, address(&sc.x_q8), stream);
+    // The read left the block input in q8_1 too (`x_q8`), for the shared
+    // expert and the routed ones.
     // The shared expert: on the branch when there is one, so it runs
     // beside the router and the routed experts.
     let sh = match branch {
@@ -356,38 +362,19 @@ pub fn forward(
     }
     quantize(address(&sc.h), m.n_ff, address(&sc.h_q8), sh);
     mmvq(&w.shared_down, address(&sc.h_q8), address(&sc.shared), sh);
+    // The router's logits and the shared expert's gate logit, one
+    // projection of the block input; the gate is applied in the combine.
     // SAFETY: as above.
     unsafe {
         check(
-            ffi::neuron_bf16_gemv(
-                address(&sc.mixed) as *const f32,
-                w.shared_scale.address() as *const u16,
-                address(&sc.scale) as *mut f32,
-                n_embd,
-                1,
-                sh,
-            ),
-            "shared gate",
-        )?;
-        check(
-            ffi::neuron_scale_by_sigmoid(
-                address(&sc.shared) as *mut f32,
-                address(&sc.scale) as *const f32,
-                s.n_embd as i32,
-                sh,
-            ),
-            "shared gate apply",
-        )?;
-    }
-    // SAFETY: as above.
-    unsafe {
-        check(
-            ffi::neuron_bf16_gemv(
+            ffi::neuron_bf16_gemv_aux1(
                 address(&sc.mixed) as *const f32,
                 w.router.address() as *const u16,
                 address(&sc.logits) as *mut f32,
                 n_embd,
                 m.experts as i64,
+                w.shared_scale.address() as *const u16,
+                address(&sc.scale) as *mut f32,
                 stream,
             ),
             "router",
@@ -415,10 +402,11 @@ pub fn forward(
     // SAFETY: as above.
     unsafe {
         check(
-            ffi::neuron_moe_combine(
+            ffi::neuron_moe_combine_gated(
                 address(&sc.parts) as *const f32,
                 address(&sc.w_route) as *const f32,
                 address(&sc.shared) as *const f32,
+                address(&sc.scale) as *const f32,
                 address(&sc.out) as *mut f32,
                 n_embd,
                 m.k as i64,

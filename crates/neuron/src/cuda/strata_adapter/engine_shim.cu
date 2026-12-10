@@ -107,6 +107,33 @@ __global__ void swiglu_kernel(const float* gate, const float* up, float* out, in
     }
 }
 
+// The MoE combine with the shared expert's gate folded in: `shared` is the
+// shared expert's unscaled output and `gate[0]` its raw gate logit. The
+// same bits as `scale_by_sigmoid_kernel` on `shared` followed by
+// `native_moe_combine`'s float4 kernel: the gate's sigmoid as that kernel
+// computes it, the scaled row rounded on its own, the routed parts as the
+// first product rounded then one FMA per expert in order, then the add.
+__global__ void combine_gated_kernel(const float4* parts, const float* weights, const float4* shared,
+                                     const float* gate, float4* out, int64_t n4, int k) {
+    const int64_t c = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= n4) return;
+    const float g = 1.0f / (1.0f + expf(-gate[0]));
+    const float w0 = weights[0];
+    const float4 p0 = parts[c];
+    float4 sum = make_float4(__fmul_rn(p0.x, w0), __fmul_rn(p0.y, w0), __fmul_rn(p0.z, w0), __fmul_rn(p0.w, w0));
+    for (int e = 1; e < k; ++e) {
+        const float w = weights[e];
+        const float4 p = parts[int64_t(e) * n4 + c];
+        sum.x = fmaf(p.x, w, sum.x);
+        sum.y = fmaf(p.y, w, sum.y);
+        sum.z = fmaf(p.z, w, sum.z);
+        sum.w = fmaf(p.w, w, sum.w);
+    }
+    const float4 sh = shared[c];
+    out[c] = make_float4(__fadd_rn(sum.x, __fmul_rn(sh.x, g)), __fadd_rn(sum.y, __fmul_rn(sh.y, g)),
+                         __fadd_rn(sum.z, __fmul_rn(sh.z, g)), __fadd_rn(sum.w, __fmul_rn(sh.w, g)));
+}
+
 __global__ void scale_by_sigmoid_kernel(float* x, const float* gate, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] *= 1.0f / (1.0f + expf(-gate[0]));
@@ -422,11 +449,18 @@ size_t neuron_gr_workspace_bytes(int64_t n_embd, int64_t hc, int64_t hc_lr) {
 }
 
 // `neuron_gr_read` with the down and up projections in the GGUF's Q8_0
-// (Strata's STRATA_HC_Q8 read, `fused_gr_read_multi` for one token); the
-// injection stays BF16.
+// (Strata's STRATA_HC_Q8 read, `fused_gr_read_multi` for one token). The
+// injection rows are Q8_0 too where `q8_inject` is not null, as upstream's
+// decode reads them; BF16 `w_inject` otherwise. With `q8_mixed` and
+// `q8_cnt` (n_embd / 32 counters, zeroed once: the kernels reset them)
+// the read may also write `mixed` as q8_1 blocks (upstream's
+// STRATA_QFUSE), quantized as upstream's fast-math quantizer does: a code
+// at a near-tie can be one off neuron_strata_quantize_q8_1's IEEE one.
+// `*q8_written` says whether it did.
 int neuron_gr_read_q8(const float* residual, const float* w_norm, const void* q8_down, const void* q8_up,
-                      const uint16_t* w_inject, float eps, int64_t n_embd, int64_t hc, int64_t hc_lr, void* workspace,
-                      float* mixed, float* inject, void* stream) {
+                      const uint16_t* w_inject, const void* q8_inject, float eps, int64_t n_embd, int64_t hc,
+                      int64_t hc_lr, void* workspace, float* mixed, float* inject, void* q8_mixed,
+                      unsigned* q8_cnt, int* q8_written, void* stream) {
     return guarded([&] {
         if (!k::fused_gr_supported(n_embd, hc, hc_lr)) throw std::invalid_argument("gr_read_q8: unsupported shape");
         const auto up = [](size_t b) { return (b + 255) / 256 * 256; };
@@ -437,13 +471,17 @@ int neuron_gr_read_q8(const float* residual, const float* w_norm, const void* q8
         a.q8_down = static_cast<const uint8_t*>(q8_down);
         a.q8_up = static_cast<const uint8_t*>(q8_up);
         a.w_inject = w_inject;
+        a.q8_inject = static_cast<const uint8_t*>(q8_inject);
         a.eps = eps;
         a.lo = reinterpret_cast<float*>(ws);
         a.rs = reinterpret_cast<float*>(ws + up(hc_lr * 4));
         a.inject_out = inject;
         a.mixed = mixed;
+        a.q8_mixed = static_cast<uint8_t*>(q8_mixed);
+        a.q8_cnt = q8_cnt;
         float* xn = reinterpret_cast<float*>(ws + up(hc_lr * 4) + up(hc * 4));
-        k::fused_gr_read_multi(&a, 1, xn, stream);
+        const bool wrote = k::fused_gr_read_multi(&a, 1, xn, stream);
+        if (q8_written) *q8_written = wrote && q8_mixed != nullptr ? 1 : 0;
     });
 }
 
@@ -681,6 +719,38 @@ int neuron_add_inplace(float* x, const float* y, int n, void* stream) {
 int neuron_swiglu(const float* gate, const float* up, float* out, int n, void* stream) {
     return guarded([&] {
         swiglu_kernel<<<(n + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(gate, up, out, n);
+    });
+}
+
+// The router's BF16 projection and one more row, `w_aux` (the shared
+// expert's gate) into `y_aux`: one launch where the build has the fused
+// kernel (Qwen4-35B-A3B's set), two otherwise. Each row's sum is the
+// same either way.
+int neuron_bf16_gemv_aux1(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out,
+                          const uint16_t* w_aux, float* y_aux, void* stream) {
+    return guarded([&] {
+        if (!k::bf16_gemv_fp32_mmvf_multi_aux(x, n_in, w, y, n_out, n_in, n_out, 1, w_aux, y_aux, 1, stream)) {
+            k::bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream);
+            k::bf16_gemv_fp32_mmvf(x, w_aux, y_aux, n_in, 1, stream);
+        }
+    });
+}
+
+// The routed experts' `k` parts weighted, plus the shared expert's row
+// scaled by the sigmoid of its gate logit `gate[0]` (see
+// `combine_gated_kernel`). `n_embd` a multiple of 4, every span 16-byte
+// aligned.
+int neuron_moe_combine_gated(const float* parts, const float* weights, const float* shared, const float* gate,
+                             float* output, int64_t n_embd, int64_t k_, void* stream) {
+    return guarded([&] {
+        const auto misaligned = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) != 0; };
+        if (n_embd <= 0 || n_embd % 4 != 0 || k_ < 1 || k_ > 16 || misaligned(parts) || misaligned(shared) ||
+            misaligned(output))
+            throw std::invalid_argument("combine_gated: unsupported shape or alignment");
+        const int64_t n4 = n_embd / 4;
+        combine_gated_kernel<<<unsigned((n4 + 127) / 128), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+            reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared), gate,
+            reinterpret_cast<float4*>(output), n4, int(k_));
     });
 }
 
